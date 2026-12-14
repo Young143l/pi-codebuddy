@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.0 - 2026-12-14
+
+设置面精简，代码约 −170 行。默认值写定，需要人选的只留四件事。
+
+- 砍掉 `/cbc budget`：cbc 本来就拿不到账户级总额度，手填与「耗尽报错自动回填」都没意义了。现在只显示已用（本会话 / pi 账本 / 本机累计）；额度耗尽仍原样抛出 cbc 报错，不再写设置。
+- 砍掉 `/cbc window`、`/cbc images`、`/cbc lean`、`/cbc timeout` 四个开关与菜单行。窗口与输出上限一律取 SDK 官方目录（`getAvailableModelsRaw`）；图片按目录 `supportsImages` 自动判定；注入剥离写死开启（实测每轮省约 1.6 万 token）；单轮超时写死 180s。
+- 上述四项以及 `sdkPath` / `bin` / `extraEnv` 保留 `settings.json` 字段读取：写了就覆盖默认值，没有 UI。`/cbc <已取消项>` 会回一行“该设置已取消，需要请写字段 <名>”然手给出当前生效值，不静默失败。
+- `/cbc` 菜单从 14 行缩到 5 行：额度与最近轮次 / 选档位 / effort / 通道 / 自检与账号；会话状态、账号三件套、重读目录、doctor 降到二级。
+- 额度页去预算表；`/cbc doctor` 多一行当前生效的上下文窗口与来源。
+- 老 `settings.json` 不需迁移：被删字段读到就忽略。
+
 ## 1.0.1 - 2026-12-14
 
 - 修 `usage` 口径：cbc 报的 `input_tokens` 包含已命中缓存那一段，而 pi / Anthropic 语义里 `input` 是未命中部分。之前直接透传，pi 算 `promptTokens = input + cacheRead` 时把上下文算了两遍：缓存命中率面板只剩真实值的一半（实测真实 97% 被显示成 49%），`totalTokens` 翻倍导致 pi 高估上下文占用、提前触发自动压缩。现在 `input = input_tokens - cache_read_input_tokens`，账本新增 `rawIn` 存整段大小。

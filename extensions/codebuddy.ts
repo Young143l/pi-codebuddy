@@ -306,6 +306,11 @@ function spawnText(bin: string, args: string[], cwd: string, timeoutMs: number):
 
 let piRef: ExtensionAPI | null = null;
 
+/** 递不递图：默认跟目录的 supportsImages 走，settings.images:false 只能进一级关掉 */
+function imagesAllowed(id: string): boolean {
+	return settings.images !== false && (metaOf(id)?.images ?? true);
+}
+
 function selectedModel(): string {
 	return settings.model ?? DEFAULT_MODEL;
 }
@@ -955,7 +960,7 @@ function streamCodebuddy(
 			const systemPrompt = getCurrentSystemPrompt(collapsed.messages) || "你是编码助手。";
 			const toolDefs = getCurrentTools(collapsed.messages);
 			const body = buildPrompt(collapsed.messages as unknown as Array<{ role: string } & Record<string, unknown>>);
-			const images = settings.images === false ? [] : body.images;
+			const images = imagesAllowed(physical) ? body.images : [];
 
 			const tools = toolDefs.map(t => ({
 				name: t.name,
@@ -1082,7 +1087,7 @@ function streamCodebuddy(
 					}
 					const delivered = rebuilt ? 0 : held.delivered;
 					const chunk = delivered === 0 ? { text: body.text, images } : renderChunk(nonSystem.slice(delivered));
-					const useImages = settings.images !== false && chunk.images.length > 0;
+					const useImages = imagesAllowed(physical) && chunk.images.length > 0;
 					const payload = useImages
 						? {
 								type: "user",
@@ -1145,13 +1150,7 @@ function streamCodebuddy(
 						held.cursorIndex = nonSystem.length - 1;
 						held.cursor = nonSystem.length ? msgKey(nonSystem[nonSystem.length - 1] as unknown as Record<string, unknown>) : "";
 						r = { ...tr.stats, stderr: res.thrown ?? "", code: res.clean ? 0 : 1 };
-						if (res.thrown && !r.quota) {
-							const m = /used\s+([\d,.]+)\s*\/\s*([\d,.]+)\s*credits/i.exec(res.thrown);
-							if (m) {
-								r.quota = res.thrown.slice(0, 300);
-								r.quotaTotal = Number(m[2].replace(/,/g, ""));
-							}
-						}
+						if (res.thrown && !r.quota && /credits/i.test(res.thrown)) r.quota = res.thrown.slice(0, 300);
 					}
 				}
 			}
@@ -1166,15 +1165,8 @@ function streamCodebuddy(
 			}
 
 			if (options?.signal?.aborted) throw Error("aborted");
-			if (r.quota) {
-				if (r.quotaTotal && settings.budgetTotal !== r.quotaTotal) {
-					settings.budgetTotal = r.quotaTotal;
-					saveSettings(settings);
-					localCache = null;
-					throw Error(`cbc 额度耗尽：${redact(r.quota)}。总额度已自动回填 ${r.quotaTotal}，额度页重进 /cbc 可看`);
-				}
-				throw Error(`cbc 额度/配额异常：${redact(r.quota)}`);
-			}
+			// 额度耗尽：cbc 报错原文透传。本扩展不再手填总额度，也不再从报错里回填
+			if (r.quota) throw Error(`cbc 额度/配额异常：${redact(r.quota)}`);
 
 			const hasToolCalls = output.content.some(c => c.type === "toolCall");
 			if (!hasToolCalls && output.content.length === 0) {
@@ -1331,7 +1323,7 @@ export default async function (pi: ExtensionAPI) {
 
 	pi.registerCommand("cbc", {
 		description: "CodeBuddy CLI 模型：额度账本与设置（模型选择在 /model）",
-		args: "[model|budget|credit|effort|timeout|images|window|lean|transport|session|account|login|logout|doctor]",
+		args: "[model|effort|credit|transport|session|account|login|logout|doctor]",
 		handler: async (args, ctx) => {
 			const parts = String(args ?? "").trim().split(/\s+/).filter(Boolean);
 			if (parts.length === 0) {
@@ -1416,7 +1408,7 @@ function reportCredit(refresh = false): string {
 		}
 		lines.push("「已用」只统计本机 cbc 会话档；在其他机器或入口花的算不到");
 	} else {
-		lines.push("未设总额度：`/cbc budget <数字>` 手填一次；撞墙时报错里的 used X/Y 会自动回填");
+		lines.push("cbc 不开放账户级剩余额度，所以不再要求填总额度；只看已用。真要显示剩余，在 " + SETTINGS_FILE + " 里写 budgetTotal");
 	}
 	lines.push(
 		`当前档 ${id}${m?.credit != null ? ` 倍率 x${m.credit}` : ""}${rate.perTurn != null ? ` · 实测 ${rate.perTurn} credit/轮${rate.per1k != null ? `、${rate.per1k} credit/1K 未命中 input` : ""}（近 ${rate.rows} 轮）` : ""}`,
@@ -1453,65 +1445,23 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 		return `effort = ${arg}`;
 	}
 
-	if (sub === "timeout") {
-		const n = Number(arg);
-		if (!Number.isFinite(n) || n < 15) return `单轮超时 = ${settings.timeoutSec ?? 300}s；用法 /cbc timeout <>=15 的秒数>`;
-		settings.timeoutSec = Math.round(n);
-		saveSettings(settings);
-		return `超时 = ${settings.timeoutSec}s`;
-	}
-
-	if (sub === "images") {
-		const on = arg === "on" || arg === "1" || arg === "true";
-		const off = arg === "off" || arg === "0" || arg === "false";
-		if (on || off) {
-			settings.images = on;
-			saveSettings(settings);
-			register();
-		}
-		const m = metaOf(selectedModel());
-		return `图片附带 = ${settings.images === false ? "关闭" : "开启"}（当前档${m?.images ? "支持" : "目录说不支持"}图片输入，只带当前轮的图）`;
-	}
-
-	if (sub === "budget") {
-		if (!arg) return reportCredit();
-		if (arg === "clear") {
-			delete settings.budgetTotal;
-			saveSettings(settings);
-			return "已清除总额度设定";
-		}
-		const n = Number(arg);
-		if (!Number.isFinite(n) || n <= 0) return "没改：用法 /cbc budget <正数 credit> 或 /cbc budget clear";
-		settings.budgetTotal = Math.round(n);
-		saveSettings(settings);
-		return reportCredit(true);
-	}
-
-	if (sub === "lean") {
-		settings.lean = settings.lean === false;
-		saveSettings(settings);
-		return `注入剥离（记忆 / 项目指令 / 子代理 / shell 快照 / 插件市场）= ${settings.lean === false ? "关闭，保留 cbc 原行为" : "开启"}，下一轮起生效`;
-	}
-
-	if (sub === "window") {
-		if (arg === "clear") {
-			const n = Object.keys(settings.window ?? {}).length;
-			delete settings.window;
-			delete settings.maxOutput;
-			saveSettings(settings);
-			register();
-			return `已清除 ${n} 条陈旧覆盖，窗口一律回到模型目录值`;
-		}
-		const id = arg ?? selectedModel();
-		const m = metaOf(id);
-		const eff = effectiveBudget(id);
-		const stale = Object.keys(settings.window ?? {}).filter(k => !discovered.meta[k]);
-		return [
-			`${id}：pi 生效窗口 ${eff.window} · 输出钳位 ${Math.min(eff.maxOut, DEFAULT_MAX_OUTPUT)}（来源：${eff.src}）`,
-			`目录 maxInputTokens=${m?.window ?? "无"} / maxOutputTokens=${m?.maxOutput ?? "无"}`,
-			"输出上限由 cbc 自己定，本扩展不把 maxTokens 下发给它；钳位只影响 pi 的预算算法",
-			stale.length ? `陈旧兜底条目：${stale.join(", ")}（/cbc window clear 清掉）` : "无陈旧兜底条目",
-		].join("\n");
+	if (sub === "timeout" || sub === "images" || sub === "budget" || sub === "lean" || sub === "window") {
+		// 这些开关已从设置面移除，只保留 settings.json 的文件级覆盖通道
+		const hint: Record<string, string> = {
+			timeout: `"timeoutSec": ${settings.timeoutSec ?? 180}`,
+			images: `"images": ${settings.images === false ? "true" : "false"}`,
+			budget: `"budgetTotal": ${settings.budgetTotal ?? 14000}`,
+			lean: `"lean": ${settings.lean === false ? "true" : "false"}`,
+			window: `"window": {"${selectedModel()}": 400000}`,
+		};
+		const now: Record<string, string> = {
+			timeout: `当前生效：单轮超时 ${settings.timeoutSec ?? 180}s`,
+			images: `当前生效：图片附带 ${settings.images === false ? "手工关闭" : "开启（并按目录 supportsImages 自动判定）"}`,
+			budget: `当前生效：总额度 ${settings.budgetTotal ? `${settings.budgetTotal}cr（cbc 不开放账户级余量，这个值只是你自己填的）` : "未设，只显示已用"}`,
+			lean: `当前生效：注入剥离 ${settings.lean === false ? "关闭（保留 cbc 原行为）" : "开启"}`,
+			window: `当前生效：窗口覆盖 ${Object.keys(settings.window ?? {}).length} 条，无覆盖时用目录值`,
+		};
+		return `这项已从设置面取消，默认值写好了。真要改就在 ${SETTINGS_FILE} 里加一行 ${hint[sub]}，下一轮起生效。\n${now[sub]}`;
 	}
 
 	if (sub === "transport") {
@@ -1609,7 +1559,8 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 			`node: ${process.execPath}`,
 			`settings: ${SETTINGS_FILE}`,
 			`账本: ${LEDGER}`,
-			`effort: ${settings.effort ?? "auto"} · 超时: ${settings.timeoutSec ?? 300}s · 图片: ${settings.images === false ? "off" : "on"} · 剥离: ${settings.lean === false ? "off" : "on"} · 总额度: ${settings.budgetTotal ?? "未设"}`,
+			`effort: ${settings.effort ?? "auto"} · 超时: ${settings.timeoutSec ?? 180}s · 图片: ${settings.images === false ? "off" : "on"} · 剥离: ${settings.lean === false ? "off" : "on"} · 总额度: ${settings.budgetTotal ?? "未设（只显示已用）"}`,
+			`窗口: ${selectedModel()} 生效 ${effectiveBudget(selectedModel()).window}（来源 ${effectiveBudget(selectedModel()).src}）· 手工覆盖 ${Object.keys(settings.window ?? {}).length} 条`,
 			lastNote ? `最近动作: ${lastNote}` : "",
 			discovered.error ? `注意: ${discovered.error}` : "",
 			lastError ? `上次错误: ${lastError.slice(0, 200)}` : "",
@@ -1618,7 +1569,7 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 			.join("\n");
 	}
 
-	return `不认识 /cbc ${sub}（可用：model / budget / credit / effort / timeout / images / window / lean / transport / session / account / login / logout / doctor，不带参数开菜单）`;
+	return `不认识 /cbc ${sub}（可用：model / effort / credit / transport / session / account / login / logout / doctor，不带参数开菜单）`;
 }
 
 function updateStatus(ctx: { ui: { setStatus(key: string, text?: string): void } }): void {
@@ -1643,26 +1594,21 @@ async function cbcMenu(ctx: ExtensionCommandContext): Promise<void> {
 		const choice = await ctx.ui.select(
 			`CodeBuddy CLI · ${discovered.version ?? "未探测到"} · 当前 ${cur}`,
 			[
-				`额度：本会话 ${round2(sessionCredit)}cr · 本机累计 ${sum.total}cr${settings.budgetTotal ? ` / 总 ${settings.budgetTotal}` : " · 未设总额度"}`,
+				`额度与最近轮次：本会话 ${round2(sessionCredit)}cr · 本机累计 ${sum.total}cr`,
 				`选档位：${cur}`,
 				`effort：${settings.effort ?? "auto（跟随 pi thinking）"}`,
-				`单轮超时：${settings.timeoutSec ?? 300}s`,
-				`历史图片：${settings.images === false ? "关闭" : "开启"}`,
-				`注入剥离：${settings.lean === false ? "关闭（保留 cbc 原行为）" : "开启"}`,
 				`通道：${settings.transport === "cli" ? "单次 cbc --print" : "agent-sdk 常驻会话"}`,
-				`常驻会话：${held ? `已建（递送 ${held.delivered} 条${heldDirty ? " · 待重建" : ""}）` : "未建"}`,
-				"账号信息",
-				"登录 / 登出",
-				`上下文窗口（只读）：${Object.keys(settings.window ?? {}).length} 条兜底值`,
-				"最近 8 轮明细",
-				"环境与自检",
-				"重读模型目录",
+				"自检与账号",
 			],
 		);
 		if (choice == null) return;
 
 		if (choice.startsWith("额度")) {
-			await ctx.ui.select("额度", reportCredit().split("\n"));
+			const rows = ledgerTail(8);
+			const detail = rows.length
+				? rows.reverse().map(r => `${new Date(r.ts).toLocaleTimeString()} ${r.model} ${r.credit}cr 未命中${r.in}/命中${r.cacheRead || 0}/出${r.out} ${r.toolCalls}tool ${r.ms}ms ${r.transport ?? "cli"}${r.rebuild ? ` ←${r.rebuild}` : ""}`)
+				: ["账本为空"];
+			await ctx.ui.select("额度与最近轮次", [...reportCredit().split("\n"), "\u2500\u2500 \u6700\u8fd1 8 \u8f6e \u2500\u2500", ...detail]);
 			continue;
 		}
 
@@ -1673,10 +1619,10 @@ async function cbcMenu(ctx: ExtensionCommandContext): Promise<void> {
 			}
 			const pick = await ctx.ui.select(
 				"选 cbc 档位（按倍率升序）",
-				sortedModelIds().map(id => (id === cur ? "▶ " : "  ") + modelLine(id)),
+				sortedModelIds().map(id => (id === cur ? "\u25b6 " : "  ") + modelLine(id)),
 			);
 			if (!pick) continue;
-			const id = pick.replace("▶ ", "").trim().split(/\s+/)[0]!;
+			const id = pick.replace("\u25b6 ", "").trim().split(/\s+/)[0]!;
 			settings.model = id;
 			saveSettings(settings);
 			register();
@@ -1697,44 +1643,6 @@ async function cbcMenu(ctx: ExtensionCommandContext): Promise<void> {
 			continue;
 		}
 
-		if (choice.startsWith("单轮超时")) {
-			const raw = await ctx.ui.input("单轮超时秒数", String(settings.timeoutSec ?? 300));
-			const n = Number(raw);
-			if (Number.isFinite(n) && n >= 15) {
-				settings.timeoutSec = Math.round(n);
-				saveSettings(settings);
-				ctx.ui.notify(`超时 = ${settings.timeoutSec}s`, "info");
-			} else if (raw != null) ctx.ui.notify("没改：要填不小于 15 的数字", "warning");
-			continue;
-		}
-
-		if (choice.startsWith("历史图片")) {
-			settings.images = settings.images === false;
-			saveSettings(settings);
-			register();
-			ctx.ui.notify(`图片附带 = ${settings.images === false ? "关闭" : "开启"}`, "info");
-			continue;
-		}
-
-		if (choice.startsWith("注入剥离")) {
-			settings.lean = settings.lean === false;
-			saveSettings(settings);
-			ctx.ui.notify(`注入剥离 = ${settings.lean === false ? "关闭（保留 cbc 原行为）" : "开启"}，下一轮起生效`, "info");
-			continue;
-		}
-
-		if (choice.startsWith("上下文窗口")) {
-			const stale = Object.keys(settings.window ?? {}).filter(k => !discovered.meta[k]);
-			const out = await cbcSubcommand(["window", cur], ctx);
-			writeReport(out ?? "");
-			const pick = await ctx.ui.select(out ?? "(无)", stale.length ? [`清除 ${stale.length} 条陈旧兜底值`] : ["知道了"]);
-			if (pick && pick.startsWith("清除")) {
-				const cleared = await cbcSubcommand(["window", "clear"], ctx);
-				if (cleared) ctx.ui.notify(cleared, "info");
-			}
-			continue;
-		}
-
 		if (choice.startsWith("通道")) {
 			const pick = await ctx.ui.select("走哪条通道", [
 				"agent-sdk 常驻会话（默认，快、省，压缩/换档会自动重建）",
@@ -1749,51 +1657,48 @@ async function cbcMenu(ctx: ExtensionCommandContext): Promise<void> {
 			continue;
 		}
 
-		if (choice.startsWith("常驻会话")) {
-			const out = (await cbcSubcommand(["session"], ctx)) ?? "拿不到会话状态";
-			writeReport(out);
-			await ctx.ui.select("常驻会话状态", out.split("\n"));
-			continue;
-		}
-
-		if (choice === "账号信息") {
-			const out = (await cbcSubcommand(["account"], ctx)) ?? "拿不到账号信息";
-			writeReport(out);
-			await ctx.ui.select("账号", out.split("\n"));
-			continue;
-		}
-
-		if (choice === "登录 / 登出") {
-			const act = await ctx.ui.select("账号操作", ["登录（拿 URL 去浏览器）", "登出（会连带干掉本机 cbc 登录态）"]);
-			if (act == null) continue;
-			const out = (await cbcSubcommand([act.startsWith("登录") ? "login" : "logout"], ctx)) ?? "没动作";
-			writeReport(out);
-			ctx.ui.notify(out, "info");
-			continue;
-		}
-
-		if (choice === "最近 8 轮明细") {
-			const rows = ledgerTail(8);
-			await ctx.ui.select(
-				"最近轮次",
-				rows.length ? rows.reverse().map(r => `${new Date(r.ts).toLocaleString()} ${r.model} ${r.credit}cr in${r.in}/out${r.out} ${r.toolCalls}tool ${r.stop} ${r.ms}ms ${r.transport ?? "cli"}${r.rebuild ? ` ←${r.rebuild}` : ""}`) : ["账本为空"],
-			);
-			continue;
-		}
-
-		if (choice === "环境与自检") {
-			const out = await cbcSubcommand(["doctor"], ctx);
-			if (out) writeReport(out);
-			await ctx.ui.select("环境与自检", (out ?? "(无)").split("\n"));
-			continue;
-		}
-
-		if (choice === "重读模型目录") {
-			const d = await discover();
-			register();
-			updateStatus(ctx);
-			const msg = d.error ?? `可选 ${d.ids.length} 档 · 目录 ${Object.keys(d.meta).length} 条${d.catalogError ? ` · ${d.catalogError}` : ""}`;
-			ctx.ui.notify(msg, d.error || d.catalogError ? "warning" : "info");
+		if (choice.startsWith("自检与账号")) {
+			const pick = await ctx.ui.select("自检与账号", [
+				"环境与自检（doctor）",
+				`常驻会话状态：${held ? `已建，递送 ${held.delivered} 条${heldDirty ? " · 待重建" : ""}` : "未建"}`,
+				"账号信息",
+				"登录 cbc",
+				"登出 cbc（会连带干掉本机登录态）",
+				"重读模型目录",
+			]);
+			if (pick == null) continue;
+			if (pick.startsWith("环境与自检")) {
+				const out = await cbcSubcommand(["doctor"], ctx);
+				if (out) writeReport(out);
+				await ctx.ui.select("环境与自检", (out ?? "(无)").split("\n"));
+				continue;
+			}
+			if (pick.startsWith("常驻会话状态")) {
+				const out = (await cbcSubcommand(["session"], ctx)) ?? "拿不到会话状态";
+				writeReport(out);
+				await ctx.ui.select("常驻会话状态", out.split("\n"));
+				continue;
+			}
+			if (pick === "账号信息") {
+				const out = (await cbcSubcommand(["account"], ctx)) ?? "拿不到账号信息";
+				writeReport(out);
+				await ctx.ui.select("账号", out.split("\n"));
+				continue;
+			}
+			if (pick.startsWith("登录") || pick.startsWith("登出")) {
+				const out = (await cbcSubcommand([pick.startsWith("登录") ? "login" : "logout"], ctx)) ?? "没动作";
+				writeReport(out);
+				ctx.ui.notify(out, "info");
+				continue;
+			}
+			if (pick.startsWith("重读模型目录")) {
+				const d = await discover();
+				register();
+				updateStatus(ctx);
+				const msg = d.error ?? `可选 ${d.ids.length} 档 · 目录 ${Object.keys(d.meta).length} 条${d.catalogError ? ` · ${d.catalogError}` : ""}`;
+				ctx.ui.notify(msg, d.error || d.catalogError ? "warning" : "info");
+				continue;
+			}
 			continue;
 		}
 	}

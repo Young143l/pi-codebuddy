@@ -1,6 +1,6 @@
 {
 	"name": "pi-codebuddy",
-	"version": "1.0.1",
+	"version": "1.1.0",
 	"description": "把 CodeBuddy CLI 当 pi 的模型供应商：pi 掌握工具与系统提示词，cbc 只出词",
 	"keywords": ["pi-package"],
 	"license": "MIT",
