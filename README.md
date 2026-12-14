@@ -37,7 +37,7 @@ cd ~/.pi/agent/git/github.com/Young143l/pi-codebuddy && npm run smoke
 | `/cbc transport [sdk\|cli]` | 通道：常驻会话 / 每轮一个子进程 |
 | `/cbc credit` | 本会话与本机累计额度、当前档实测单价 |
 | `/cbc session` | 常驻会话状态：会话 id、递送到第几条、上次重建原因、目录来源 |
-| `/cbc account` / `login` / `logout` | 账号信息、登录、登出（登出要两道确认，会连带清掉本机 cbc 的登录态） |
+| `/cbc account` / `login` / `logout` | 账号信息、登录（自动开浏览器，URL 另存 `login-url.txt`）、登出（一道确认，会连带清掉本机 cbc 的登录态） |
 | `/cbc doctor` | 自检：包内 CLI 路径与版本、可选模型数、通道、shim、生效窗口、强度对照 |
 
 默认模型 `deepseek-v4.1-flash`（倍率 x0.11），默认走常驻会话。**推理强度没有独立开关**：只跟随 pi 的 `/thinking`，该档不支持的强度自动贴合到最近的一个（`xhigh` / `max` 按档位能力开放，不支持的档在 `/thinking` 里根本不出现）。

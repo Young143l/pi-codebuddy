@@ -1573,19 +1573,26 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 	}
 
 	if (sub === "login") {
+		let shown = "";
 		try {
 			const info = await sdkLogin(homedir(), settings.sdkPath, url => {
-				if (ctx.hasUI) ctx.ui.notify(`登录地址（自己复制去浏览器打开）：${url}`, "info");
-				else writeReport(`登录地址：${url}`);
+				shown = url;
+				try {
+					writeFileSync(join(HOME, "login-url.txt"), url + "\n");
+				} catch {
+					/* 写不下还有 last-report */
+				}
+				writeReport(`登录地址（已尝试自动开浏览器；没弹就手动访问下面这行）：\n${url}`);
+				if (ctx.hasUI) ctx.ui.notify("已尝试打开浏览器授权，最长等 3 分钟；没弹出就看 " + join(HOME, "login-url.txt"), "info");
 			});
 			dropHeld("重新登录");
-			const name = (info as { userName?: string; nickname?: string; email?: string }).userName ?? (info as { nickname?: string }).nickname ?? (info as { email?: string }).email;
 			authCache = null;
 			authBroken = "";
 			authState(true);
+			const name = (info as { userName?: string; nickname?: string; email?: string }).userName ?? (info as { nickname?: string }).nickname ?? (info as { email?: string }).email;
 			return name ? `已登录：${name}` : `登录流程结束（返回里没有用户名，/cbc account 确认）`;
 		} catch (e) {
-			return `登录失败：${redact(errText(e)).slice(0, 200)}`;
+			return `登录失败：${redact(errText(e)).slice(0, 200)}${shown ? `\n地址（可手动打开）：${shown}` : ""}\n或者在自己的终端里跑一次 cbc，用它的 /login`;
 		}
 	}
 
@@ -1604,10 +1611,8 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 				return `登出失败：${redact(errText(e)).slice(0, 200)}`;
 			}
 		}
-		const ok1 = await ctx.ui.confirm("登出 CodeBuddy？", "会同时清掉本机 cbc 命令行的登录态，之后要重新扫码登录。");
+		const ok1 = await ctx.ui.confirm("登出 CodeBuddy？", "会同时清掉本机 cbc 命令行的登录态，之后要重新走浏览器授权。");
 		if (!ok1) return "没动：已取消登出";
-		const typed = String((await ctx.ui.input("再确认", "输入 logout 才执行")) ?? "").trim();
-		if (typed !== "logout") return `没动：确认词不是 logout（输了「${typed}」）`;
 		try {
 			dropHeld("登出");
 			await sdkLogout(homedir(), settings.sdkPath);

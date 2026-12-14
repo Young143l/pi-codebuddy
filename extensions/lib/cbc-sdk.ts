@@ -22,6 +22,7 @@
  * 所以运行时契约必须直接拼进 systemPrompt 正文。
  */
 
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -282,13 +283,36 @@ export async function sdkRawModels(session: any): Promise<Array<Record<string, u
 	return Array.isArray(raw) ? (raw as Array<Record<string, unknown>>) : [];
 }
 
-/** 登录：只把 URL 交给调用方，不自动开浏览器 */
-export async function sdkLogin(homedir: string, override: string | undefined, onUrl: (url: string) => void): Promise<Record<string, unknown>> {
+/** 登录：拿到 URL 后默认直接开浏览器（CBC_NO_BROWSER=1 关掉），并且带超时 */
+export async function sdkLogin(
+	homedir: string,
+	override: string | undefined,
+	onUrl: (url: string) => void,
+	opts?: { openBrowser?: boolean; timeoutMs?: number },
+): Promise<Record<string, unknown>> {
 	const { mod, error } = await loadSdk(homedir, override);
 	if (!mod) throw Error(error ?? "SDK 未加载");
 	const fn = mod.unstable_v2_authenticate ?? mod.authenticate;
 	if (typeof fn !== "function") throw Error("SDK 没有 unstable_v2_authenticate");
-	const res = await fn({ onAuthUrl: (s: { authUrl?: string }) => onUrl(s?.authUrl ?? "(没拿到 URL)") });
+	let opened = false;
+	const res = await fn({
+		timeout: opts?.timeoutMs ?? 180000,
+		onAuthUrl: (s: { authUrl?: string }) => {
+			const url = String(s?.authUrl ?? "");
+			onUrl(url || "(没拿到 URL)");
+			if (opened || opts?.openBrowser === false || process.env.CBC_NO_BROWSER === "1" || !url) return;
+			opened = true;
+			try {
+				const cmd = process.platform === "win32" ? "cmd" : process.platform === "darwin" ? "open" : "xdg-open";
+				const args = process.platform === "win32" ? ["/c", "start", "", url] : [url];
+				const child = spawn(cmd, args, { stdio: "ignore", detached: true });
+				child.on("error", () => {});
+				child.unref();
+			} catch {
+				/* 开不了浏览器就靠 URL 文本本身 */
+			}
+		},
+	});
 	const info = (res?.userinfo ?? res ?? {}) as Record<string, unknown>;
 	const safe: Record<string, unknown> = {};
 	for (const [k, v] of Object.entries(info)) {
