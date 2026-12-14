@@ -1597,7 +1597,7 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 	}
 
 	if (sub === "logout") {
-		// 这一步会把本机 cbc 命令行一起踢下线，无头模式要显式两个参数，有 UI 要连过两道
+		// 这一步会把本机 cbc 命令行一起踢下线：无头要显式 confirm yes，有 UI 过一道确认
 		if (!ctx.hasUI) {
 			if (!(parts[1] === "confirm" && parts[2] === "yes")) return "没动：登出会连带清掉本机 cbc 命令行的登录态。确认请执行 /cbc logout confirm yes";
 			try {
