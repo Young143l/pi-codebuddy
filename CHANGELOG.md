@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.1 - 2026-12-14
+
+- 修 `usage` 口径：cbc 报的 `input_tokens` 包含已命中缓存那一段，而 pi / Anthropic 语义里 `input` 是未命中部分。之前直接透传，pi 算 `promptTokens = input + cacheRead` 时把上下文算了两遍：缓存命中率面板只剩真实值的一半（实测真实 97% 被显示成 49%），`totalTokens` 翻倍导致 pi 高估上下文占用、提前触发自动压缩。现在 `input = input_tokens - cache_read_input_tokens`，账本新增 `rawIn` 存整段大小。
+- 影响范围：仅记账与统计字段，不影响回复内容与工具行为。`/cbc credit` 的实测单价（`measuredRate`）兼容新旧两种口径的账本行。
+
 ## 1.0.0 - 2026-12-14
 
 首个可分发版本。

@@ -368,6 +368,8 @@ interface LedgerRow {
 	effort: string;
 	ms: number;
 	in: number;
+	/** cbc 报的整段 prompt（含命中）；1.0.1 之前 `in` 存的就是这个值 */
+	rawIn?: number;
 	out: number;
 	cacheRead: number;
 	credit: number;
@@ -1192,6 +1194,7 @@ function streamCodebuddy(
 				effort: effort ?? "-",
 				ms: Date.now() - started,
 				in: output.usage.input,
+				rawIn: r.rawIn || output.usage.input + output.usage.cacheRead,
 				out: output.usage.output,
 				cacheRead: output.usage.cacheRead,
 				credit: round2(r.credit),
@@ -1383,7 +1386,8 @@ function measuredRate(id: string): { per1k: number | null; perTurn: number | nul
 	if (!pick.length) return { per1k: null, perTurn: null, rows: 0 };
 	const credit = pick.reduce((a, r) => a + r.credit, 0);
 	// 缓存命中的 token 实际不贵（倍率已体现在 credit 里），算每千价时用未命中部分
-	const fresh = pick.reduce((a, r) => a + Math.max(0, r.in - (r.cacheRead || 0)), 0);
+	// 新行（1.0.1+）的 in 已经是未命中部分；老行的 in 是整段，得减掉 cacheRead
+	const fresh = pick.reduce((a, r) => a + (r.rawIn != null ? r.in : Math.max(0, r.in - (r.cacheRead || 0))), 0);
 	return {
 		per1k: fresh ? Math.round((credit / fresh) * 1000 * 100) / 100 : null,
 		perTurn: Math.round((credit / pick.length) * 100) / 100,

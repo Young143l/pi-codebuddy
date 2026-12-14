@@ -18,6 +18,9 @@ export interface TurnStats {
 	creditStatus?: string;
 	calls: number;
 	in: number;
+	/** cbc 报的整段 prompt token（含命中部分）。口径：input_tokens 包含 cache_read，
+	 *  而 pi / Anthropic 语义里 input 是**未命中**那一段，所以这里两者分开存 */
+	rawIn: number;
 	out: number;
 	cacheRead: number;
 	window?: number;
@@ -39,7 +42,7 @@ export interface Translator {
 }
 
 export function createTranslator(output: AssistantMessage, stream: AssistantMessageEventStream, prefix: string): Translator {
-	const stats: TurnStats = { rows: 0, credit: 0, calls: 0, in: 0, out: 0, cacheRead: 0, toolCalls: 0 };
+	const stats: TurnStats = { rows: 0, credit: 0, calls: 0, in: 0, rawIn: 0, out: 0, cacheRead: 0, toolCalls: 0 };
 	const openBlocks = new Map<number, { contentIndex: number; args?: ToolCallArgumentsStream }>();
 	const stages = new Map<string, number | undefined>();
 	let creditRows = 0;
@@ -79,9 +82,10 @@ export function createTranslator(output: AssistantMessage, stream: AssistantMess
 			stats.creditStatus = tu.total.creditStatus ?? (snapCredits == null ? "unknown" : stats.creditStatus);
 			const u = (tu.total as { usage?: Record<string, number> }).usage;
 			if (u && typeof u.input_tokens === "number") {
-				stats.in = u.input_tokens;
-				stats.out = u.output_tokens ?? 0;
+				stats.rawIn = u.input_tokens;
 				stats.cacheRead = u.cache_read_input_tokens ?? 0;
+				stats.in = Math.max(u.input_tokens - stats.cacheRead, 0);
+				stats.out = u.output_tokens ?? 0;
 			}
 		}
 		if (snapCredits != null) stats.credit = snapCredits;
@@ -192,9 +196,13 @@ export function createTranslator(output: AssistantMessage, stream: AssistantMess
 			const usage = event.usage as Record<string, number> | undefined;
 			output.stopReason = mapStop(d?.stop_reason);
 			if (usage) {
-				output.usage.input = usage.input_tokens ?? 0;
+				// cbc 的 input_tokens 含已缓存部分，而 Anthropic 语义里 input 是未命中的；
+				// 不减掉会让 pi 的 promptTokens 翻倍（cache-stats.js 算 input+cacheRead），
+				// 命中率看着只剩一半，上下文占用也会虚高一倍
+				const cacheRead = usage.cache_read_input_tokens ?? 0;
+				output.usage.input = Math.max((usage.input_tokens ?? 0) - cacheRead, 0);
 				output.usage.output = usage.output_tokens ?? 0;
-				output.usage.cacheRead = usage.cache_read_input_tokens ?? 0;
+				output.usage.cacheRead = cacheRead;
 				output.usage.cacheWrite = usage.cache_creation_input_tokens ?? 0;
 				output.usage.totalTokens = output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
 			}
@@ -221,9 +229,11 @@ export function createTranslator(output: AssistantMessage, stream: AssistantMess
 			const usage = (row as { message?: { usage?: Record<string, number> } }).message?.usage;
 			if (usage && typeof usage.input_tokens === "number" && !meta["codebuddy.ai/turnUsage"]) {
 				// 有 turnUsage 时以它为本轮口径，别把会话累计加进来
-				stats.in += usage.input_tokens;
+				const cacheRead = usage.cache_read_input_tokens ?? 0;
+				stats.rawIn += usage.input_tokens;
+				stats.cacheRead += cacheRead;
+				stats.in += Math.max(usage.input_tokens - cacheRead, 0);
 				stats.out += usage.output_tokens ?? 0;
-				stats.cacheRead += usage.cache_read_input_tokens ?? 0;
 				stats.calls++;
 			}
 			// SDK/CLI 的 assistant 行也带 content 块；stream_event 已处理过就跳过
