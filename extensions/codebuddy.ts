@@ -70,6 +70,35 @@ const DEFAULT_MAX_OUTPUT = 32000;
 const DEFAULT_MODEL = "deepseek-v4.1-flash";
 /** cbc 自己缓存的平台模型目录：带倍率、真实窗口、可用 effort */
 const CATALOG_GLOB_DIR = join(homedir(), ".codebuddy", "local_storage");
+const CODEBUDDY_DIR = join(homedir(), ".codebuddy");
+/** 认认证类失败：既可能出现在错误文本里，也可能当正常 assistant 文本回来（实测未登录时是后者：
+ *  "Authentication required. Please use /login command to sign in to your account"） */
+const AUTH_FAIL = /authentication required|please use \/login|not logged in|unauthorized|401|invalid.{0,12}token|token.{0,12}expired|未登录|登录态|鉴权失败|authenticat/i;
+
+type AuthState = "logged" | "unknown" | "missing";
+let authCache: { at: number; state: AuthState } | null = null;
+let authBroken = "";
+
+/**
+ * 登录态只能近似判：token 在系统钥匙串里，本包一律不碰。
+ * 只看目录里有没有「跑成过会话」的痕迹——纯存在性，不读任何内容。
+ */
+function authState(force = false): AuthState {
+	if (!force && authCache && Date.now() - authCache.at < 300000) return authCache.state;
+	let state: AuthState = "missing";
+	try {
+		const sessions = join(CODEBUDDY_DIR, "sessions");
+		const hasSession = existsSync(sessions) && readdirSync(sessions).length > 0;
+		// 不能用 local_storage 当凭据：实测没登录也能拉回目录缓存（假 HOME 里就生成了两个 entry）
+		if (hasSession) state = "logged";
+		// 有 ~/.codebuddy 但没会话档：多半装过没跑成，别误拦，交给报错回推
+		else if (existsSync(CODEBUDDY_DIR)) state = "unknown";
+	} catch {
+		state = "unknown";
+	}
+	authCache = { at: Date.now(), state };
+	return state;
+}
 const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"];
 const EFFORTS = EFFORT_ORDER as readonly string[];
 const EFFORT_BY_LEVEL: Record<string, string> = {
@@ -619,6 +648,11 @@ function errText(e: unknown): string {
 }
 
 // 记账字段见 lib/cbc-translate.ts 的 TurnStats
+/** PI_CBC_DEBUG=1 时，把本轮 cbc 的原始行落在 run 目录里（与 mcp.json 同目录） */
+function debugRows(mcpFile: string): string | undefined {
+	return process.env.PI_CBC_DEBUG === "1" ? join(dirname(mcpFile), "rows.jsonl") : undefined;
+}
+
 function runTurn(params: {
 	cli: { command: string; baseArgs: string[] };
 	modelId: string;
@@ -634,7 +668,7 @@ function runTurn(params: {
 	output: AssistantMessage;
 	stream: AssistantMessageEventStream;
 }): Promise<TurnStats & { stderr: string; code: number | null }> {
-	const tr = createTranslator(params.output, params.stream, PREFIX);
+	const tr = createTranslator(params.output, params.stream, PREFIX, debugRows(params.mcpFile));
 	const args = [
 		"--print",
 		"--input-format",
@@ -1107,7 +1141,7 @@ function streamCodebuddy(
 								},
 							}
 						: chunk.text;
-					const tr = createTranslator(output, stream, PREFIX);
+					const tr = createTranslator(output, stream, PREFIX, debugRows(mcpFile));
 					let res: { thrown?: string; clean: boolean } | null = null;
 					try {
 						res = await sdkSendTurn(held.handle, payload, row => tr.onRow(row), options?.signal, timeoutSec * 1000);
@@ -1178,6 +1212,15 @@ function streamCodebuddy(
 			// 额度耗尽：cbc 报错原文透传。本扩展不再手填总额度，也不再从报错里回填
 			if (r.quota) throw Error(`cbc 额度/配额异常：${redact(r.quota)}`);
 
+			// 未登录时 cbc 把提示当正常回答递回来，不拦下来就是个“什么都没说”的轮次
+			const onlyText = output.content.length === 1 && output.content[0]?.type === "text" ? String((output.content[0] as { text?: string }).text ?? "") : "";
+			if (onlyText && AUTH_FAIL.test(onlyText)) {
+				authBroken = onlyText.slice(0, 160);
+				authCache = null;
+				dropHeld("认证失败");
+				throw Error(`CodeBuddy 登录态不可用：${authBroken}\n在 pi 里跑 /cbc 走登录（或 /cbc login 直连）`);
+			}
+
 			const hasToolCalls = output.content.some(c => c.type === "toolCall");
 			if (!hasToolCalls && output.content.length === 0) {
 				const tail = redact((r.stderr || "").trim().slice(-400));
@@ -1211,6 +1254,7 @@ function streamCodebuddy(
 				rebuild: rebuildWhy || undefined,
 			});
 			lastError = null;
+			authBroken = "";
 
 			stream.push({ type: "done", reason: output.stopReason as Exclude<StopReason, "pending">, message: output });
 			stream.end();
@@ -1220,6 +1264,10 @@ function streamCodebuddy(
 			output.errorMessage = redact(errText(e));
 			if (aborted) output.errorMessage = "已中断";
 			lastError = output.errorMessage ?? "unknown";
+			if (!aborted && AUTH_FAIL.test(output.errorMessage ?? "") && !output.errorMessage?.startsWith("CodeBuddy 登录态不可用")) {
+				authBroken = (output.errorMessage ?? "").slice(0, 160);
+				output.errorMessage = `CodeBuddy 登录态不可用：${authBroken}\n在 pi 里跑 /cbc 走登录（或 /cbc login 直连）`;
+			}
 			if (!aborted && /context|too long|maximum context|超出/i.test(output.errorMessage ?? "")) {
 				// 不能读 try 里的局部变量：错如果在它们声明前就抛了，这里会撞 TDZ，连 error 事件都推不出去
 				const cur = selectedModel();
@@ -1512,6 +1560,9 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 			});
 			dropHeld("重新登录");
 			const name = (info as { userName?: string; nickname?: string; email?: string }).userName ?? (info as { nickname?: string }).nickname ?? (info as { email?: string }).email;
+			authCache = null;
+			authBroken = "";
+			authState(true);
 			return name ? `已登录：${name}` : `登录流程结束（返回里没有用户名，/cbc account 确认）`;
 		} catch (e) {
 			return `登录失败：${redact(errText(e)).slice(0, 200)}`;
@@ -1525,6 +1576,9 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 			try {
 				dropHeld("登出");
 				await sdkLogout(homedir(), settings.sdkPath);
+				authCache = null;
+				authBroken = "";
+				authState(true);
 				return "已登出：缓存 token 已清除，下一轮会失败，用 /cbc login 重登";
 			} catch (e) {
 				return `登出失败：${redact(errText(e)).slice(0, 200)}`;
@@ -1537,6 +1591,9 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 		try {
 			dropHeld("登出");
 			await sdkLogout(homedir(), settings.sdkPath);
+			authCache = null;
+			authBroken = "";
+			authState(true);
 			return "已登出：下一轮会失败，用 /cbc login 重登";
 		} catch (e) {
 			return `登出失败：${redact(errText(e)).slice(0, 200)}`;
@@ -1552,6 +1609,8 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 			`可选档: ${discovered.ids.length}（--help）· 目录条目 ${Object.keys(discovered.meta).length}${age != null ? ` · 缓存 ${age} 天前` : ""}`,
 			`当前档: ${modelLine(selectedModel())}`,
 			`模型目录: ${CATALOG_GLOB_DIR}${discovered.catalogError ? ` · ${discovered.catalogError}` : ""}（来源：${discovered.catalogSource ?? "local_storage"}）`,
+			`登录态: ${({ logged: "本地有会话档（未确证，真要确证走 /cbc account）", unknown: "有 ~/.codebuddy 但没会话档，按已登录放行", missing: "未见任何登录痕迹，/cbc 会先要求登录" })[authState()]}`,
+			authBroken ? `上次认证错误: ${authBroken.slice(0, 120)}` : "",
 			`通道: ${settings.transport ?? "sdk"} · SDK: ${sdkLoadedPath() ?? "未加载"}`,
 			`常驻会话: ${held ? `${held.handle.sessionId}（已递送 ${held.delivered} 条）` : "无"}${heldDirty ? " · 待重建" : ""}`,
 			`shim: ${shim} ${existsSync(shim) ? "ok" : "缺失"}`,
@@ -1573,6 +1632,14 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 }
 
 function updateStatus(ctx: { ui: { setStatus(key: string, text?: string): void } }): void {
+	if (authBroken) {
+		ctx.ui.setStatus("codebuddy", "cbc 登录态异常 · 跑 /cbc 登录");
+		return;
+	}
+	if (authState() === "missing") {
+		ctx.ui.setStatus("codebuddy", "cbc 未登录 · 跑 /cbc 登录");
+		return;
+	}
 	if (!discovered.version) {
 		ctx.ui.setStatus("codebuddy", "cbc 不可用");
 		return;
@@ -1599,8 +1666,39 @@ async function showPage(ctx: ExtensionCommandContext, title: string, lines: stri
 	await ctx.ui.select(title, [...lines.map(l => `  ${l}`), "↩ 返回"]);
 }
 
+/**
+ * 未登录 / 认证异常时的门禁页（硬门禁：不登录就只能看个自检）。
+ * 返 "pass" 继续主菜单，返 "exit" 关掉菜单。
+ */
+async function cbcGate(ctx: ExtensionCommandContext): Promise<"pass" | "exit"> {
+	const state = authState();
+	if (!authBroken && state !== "missing") return "pass";
+	const head = authBroken ? `cbc · 上次调用报认证错误：${authBroken.slice(0, 80)}` : "cbc · 没检测到 CodeBuddy 登录态";
+	const opts = authBroken
+		? ["现在登录（重新拿一次登录态）", "看自检找原因（只读，约 10s）", "清掉这个标记（我确认已经好了）"]
+		: ["现在登录（把 URL 打给你，浏览器扫码）", "看自检找原因（只读，约 10s）"];
+	const pick = await ctx.ui.select(head, opts);
+	if (pick == null) return "exit";
+	if (pick.startsWith("清掉")) {
+		authBroken = "";
+		return "pass";
+	}
+	if (pick.startsWith("看自检")) {
+		const out = await cbcSubcommand(["doctor"], ctx);
+		if (out) writeReport(out);
+		await showPage(ctx, "环境与自检（没登录，先看这里）", (out ?? "(无)").split("\n"));
+		return "exit";
+	}
+	const out = (await cbcSubcommand(["login"], ctx)) ?? "没动作";
+	writeReport(out);
+	ctx.ui.notify(out, "info");
+	return out.startsWith("登录失败") ? "exit" : "pass";
+}
+
 async function cbcMenu(ctx: ExtensionCommandContext): Promise<void> {
 	for (;;) {
+		const gate = await cbcGate(ctx);
+		if (gate === "exit") return;
 		const cur = selectedModel();
 		const m = metaOf(cur);
 		const sum = ledgerSum();
@@ -1635,10 +1733,11 @@ async function cbcMenu(ctx: ExtensionCommandContext): Promise<void> {
 
 		if (choice === "推理强度") {
 			const allowed = metaOf(cur)?.efforts ?? [];
+			const auto = pickEffort(metaOf(cur), { reasoning: ctx.thinkingLevel ?? "medium" } as never);
 			const opts = ["auto", ...(allowed.length ? EFFORT_ORDER.filter(e => allowed.includes(e)) : EFFORT_ORDER)];
 			const pick = await ctx.ui.select(
-				`推理强度 · ${cur} ${allowed.length ? `支持 ${allowed.join(" / ")}` : "目录未标注可用值"} · 选不支持的值会被贴合到最近的一个`,
-				opts.map(o => (o === (settings.effort ?? "auto") ? `▶ ${o}` : `  ${o}`)).map(s => s.replace("auto", "auto（跟随 pi thinking）")),
+				`推理强度 · ${cur} ${allowed.length ? `支持 ${allowed.join(" / ")}` : "目录未标注可用值"} · 选不支持的值会被贴合到最近的一个` + (settings.effort == null || settings.effort === "auto" ? ` · 现在 auto = ${auto}` : ""),
+				opts.map(o => (o === (settings.effort ?? "auto") ? `▶ ${o}` : `  ${o}`)).map(s => s.replace("auto", `auto（跟随 pi thinking${settings.effort == null || settings.effort === "auto" ? `，当前 = ${auto}` : ""}）`)),
 			);
 			if (!pick || pick === "↩ 返回") continue;
 			const v = pick.replace(/[▶\s]/g, "").replace(/（.*/, "");
@@ -1667,6 +1766,7 @@ async function cbcMenu(ctx: ExtensionCommandContext): Promise<void> {
 		}
 
 		if (choice === "诊断与账号") {
+			const logged = authState() === "logged" && !authBroken;
 			const pick = await ctx.ui.select("诊断与账号", [
 				"用量汇总",
 				"最近 8 轮",
@@ -1675,7 +1775,7 @@ async function cbcMenu(ctx: ExtensionCommandContext): Promise<void> {
 				"刷新档位目录",
 				"账号信息（约 10s）",
 				"────────",
-				"登录 cbc",
+				...(logged ? [] : ["登录 cbc"]),
 				"⚠ 登出 cbc（连带干掉本机登录态）",
 			]);
 			if (pick == null || pick === "────────") continue;

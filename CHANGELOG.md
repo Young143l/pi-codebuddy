@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.2.0 - 2026-12-14
+
+- **修一个丢正文的 bug**（比较严重）：cbc 以整块 `assistant` 行递回（本轮没有增量 `stream_event`）时，翻译层只发了 `content_block_start` / `content_block_stop`，而正文是靠 `content_block_delta` 填的——结果那一轮留着一个**空 text 块**，模型说了什么全丢；工具调用同理会丢参数。现在兜底路径会补上完整 delta。未登录时 cbc 就是一整块递回，所以那个提示以前被默默吞掉了。
+- **登录态门禁**：`/cbc` 开头先判。只看 `~/.codebuddy/sessions/` 有没有会话档（纯目录存在性，不读任何文件内容），没登录过就直接进“现在登录 / 看自检”页；token 在系统钥匙串里，本包不碰。
+- **认认证失败**：未登录时 cbc 会把 `Authentication required…` 当**正常回答**递回来，现在识别这类文案，当成错误抛出并写明“跑 /cbc 登录”，同时记下状态；任何一轮成功自动清除。
+- `local_storage/entry_*.info` 不能当登录凭据（实测没登录也能拉到目录缓存），从判定信号里去掉。
+- 菜单“推理强度”标题与选项里显示 `auto` 此刻到底解成了什么（例如 `auto = high`），不再让人猜。
+- 新增 `PI_CBC_DEBUG=1`：把本轮 cbc 递回的原始行落在 `~/.cache/pi-cbc/runs/<id>/rows.jsonl`，排“为什么没输出”这类事用。
+- 状态栏未登录时显示 `cbc 未登录 · 跑 /cbc 登录`；`/cbc doctor` 多一行登录态与上次认证错误。
+
 ## 2.1.0 - 2026-12-14
 
 去掉总额度这一整套，`/cbc` 菜单重排。

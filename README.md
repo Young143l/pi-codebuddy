@@ -7,7 +7,7 @@
 ## 装
 
 ```bash
-pi install git:github.com/Young143l/pi-codebuddy@v2.1.0
+pi install git:github.com/Young143l/pi-codebuddy@v2.2.0
 ```
 
 需要 node ≥ 20 和能访问 npm registry。依赖 `@tencent-ai/agent-sdk` 自带一份完整的 CodeBuddy CLI（约 264MB），**所以你不必再单独装 `@tencent-ai/codebuddy-code`**——本包只用自带那份，版本跟 SDK 一起钉死。
@@ -23,10 +23,12 @@ cd ~/.pi/agent/git/github.com/Young143l/pi-codebuddy && npm run smoke
 ## 用
 
 ```
-/cbc login          首次：把登录 URL 打给你，浏览器扫一下（有系统 cbc 登录态则直接可用）
+/cbc                菜单；从没登录过时会先把你拦在登录页
 /model              选 codebuddy/cbc
-/cbc                菜单：额度与最近轮次 / 选档位 / effort / 通道 / 自检与账号
+/cbc login          不想开菜单就直接这条：把登录 URL 打给你，浏览器扫一下
 ```
+
+登录态只按本地痕迹近似判（看 `~/.codebuddy/sessions/` 里有没有会话档，**不读任何文件内容**）；token 在系统钥匙串里，本包不碰。判不准时按已登录放行，真撞上认证失败会把 cbc 那句 `Authentication required…` 转成人话报错，下次进 `/cbc` 就走登录页。
 
 | 命令 | 作用 |
 |---|---|
@@ -71,6 +73,8 @@ cd ~/.pi/agent/git/github.com/Young143l/pi-codebuddy && npm run smoke
 | `window` / `maxOutput` | 空 | 按档覆盖上下文窗口与输出钳位，优先于目录值 |
 | `extraEnv` | 空 | 额外塞给子进程的环境变量 |
 | `sdkPath` | 自动 | 指定 SDK 入口。`bin` 与 `budgetTotal` 已废弃（外部 cbc 不参与、总额度不再统计），读到也忽略 |
+
+想要原始数据：`PI_CBC_DEBUG=1 pi ...` 会把 cbc 每轮递回的消息行落在 `~/.cache/pi-cbc/runs/<id>/rows.jsonl`。
 
 调试产物也在 `~/.cache/pi-cbc/`：`usage.jsonl` 每轮一行（含通道与重建原因）、`runs/<id>/` 保留 1 小时的 `tools.json` / `mcp.json` / `calls.jsonl` / `sizes.json`、`catalog-sdk.json` 是从 SDK 拿到的官方档位目录。**注意 `runs/` 里落的是你真实的工具入参与提示词，别提交进 git，要清就 `rm -rf ~/.cache/pi-cbc/runs`。**
 

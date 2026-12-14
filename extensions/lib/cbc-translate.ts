@@ -10,6 +10,7 @@
  *  - `kind:"snapshot"` 与 `result._meta["codebuddy.ai/turnUsage"]` 是同一事实；
  *  - `creditStatus:"unknown"` 时 total 里根本没有 credits，不能当 0。
  */
+import { appendFileSync } from "node:fs";
 import { ToolCallArgumentsStream, type AssistantMessage, type AssistantMessageEventStream } from "@earendil-works/pi-ai";
 
 export interface TurnStats {
@@ -41,7 +42,7 @@ export interface Translator {
 	finalize: () => void;
 }
 
-export function createTranslator(output: AssistantMessage, stream: AssistantMessageEventStream, prefix: string): Translator {
+export function createTranslator(output: AssistantMessage, stream: AssistantMessageEventStream, prefix: string, dumpFile?: string): Translator {
 	const stats: TurnStats = { rows: 0, credit: 0, calls: 0, in: 0, rawIn: 0, out: 0, cacheRead: 0, toolCalls: 0 };
 	const openBlocks = new Map<number, { contentIndex: number; args?: ToolCallArgumentsStream }>();
 	const stages = new Map<string, number | undefined>();
@@ -213,6 +214,14 @@ export function createTranslator(output: AssistantMessage, stream: AssistantMess
 
 	function onRow(row: Record<string, unknown>) {
 		stats.rows++;
+		// PI_CBC_DEBUG=1 时把 cbc 递回来的原始行全落盘，排「为什么没输出」这类事全靠它
+		if (dumpFile) {
+			try {
+				appendFileSync(dumpFile, JSON.stringify(row) + "\n");
+			} catch {
+				/* 落盘失败不影响本轮 */
+			}
+		}
 		const meta = (row._meta ?? {}) as Record<string, unknown>;
 		if (Object.keys(meta).length) {
 			takeTurnUsage(meta);
@@ -239,7 +248,15 @@ export function createTranslator(output: AssistantMessage, stream: AssistantMess
 			// SDK/CLI 的 assistant 行也带 content 块；stream_event 已处理过就跳过
 			const blocks = (row as { message?: { content?: Array<Record<string, unknown>> } }).message?.content;
 			if (blocks && !openBlocks.size && !stats.toolCalls && output.content.length === 0) {
-				for (const b of blocks) onEvent({ type: "content_block_start", index: -1, content_block: b }), onEvent({ type: "content_block_stop", index: -1 });
+				// 整块递回来（没有增量 stream_event）时，光发 start/stop 会留下一个空 text 块——正文全丢。
+				// 必须再补一条完整内容的 delta。
+				blocks.forEach((b, i) => {
+					onEvent({ type: "content_block_start", index: i, content_block: b });
+					if (b.type === "text" && b.text) onEvent({ type: "content_block_delta", index: i, delta: { type: "text_delta", text: String(b.text) } });
+					else if (b.type === "thinking" && b.thinking) onEvent({ type: "content_block_delta", index: i, delta: { type: "thinking_delta", thinking: String(b.thinking) } });
+					else if (b.type === "tool_use") onEvent({ type: "content_block_delta", index: i, delta: { type: "input_json_delta", partial_json: JSON.stringify(b.input ?? {}) } });
+					onEvent({ type: "content_block_stop", index: i });
+				});
 			}
 			return;
 		}
