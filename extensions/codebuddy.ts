@@ -94,7 +94,7 @@ interface CbcSettings {
 	/** false 则不注入 LEAN_ENV，用于对比 cbc 自带脚手架到底吃多少上下文 */
 	lean?: boolean;
 	extraEnv?: Record<string, string>;
-	/** 订阅总额度（cbc 不暴露，手填或从耗尽报错回填） */
+	/** 订阅总额度：2.1.0 起废弃（cbc 拿不到总数），读到也忽略 */
 	budgetTotal?: number;
 	/** sdk = agent-sdk 常驻会话（默认），cli = 每轮一个 cbc --print 子进程 */
 	transport?: "sdk" | "cli";
@@ -860,6 +860,20 @@ let lastNote = "";
 
 let catalogViaSdk = false;
 
+/** 菜单里的“刷新档位目录”：有活会话就真去调 SDK 官方接口，没会话只能重读 --help + local_storage */
+async function refreshCatalogNow(): Promise<string> {
+	const sess = held?.handle?.session;
+	if (sess) {
+		catalogViaSdk = false;
+		await refreshCatalog(sess);
+		return `${catalogViaSdk ? "已从 SDK 官方接口刷新" : `SDK 没拿到，回 local_storage：${discovered.catalogError ?? ""}`}· 可选 ${discovered.ids.length} 档 · 目录 ${Object.keys(discovered.meta).length} 条`;
+	}
+	catalogViaSdk = false;
+	const d = await discover();
+	register();
+	return d.error ?? `重读 --help 与 local_storage：可选 ${d.ids.length} 档 · 目录 ${Object.keys(d.meta).length} 条${d.catalogError ? ` · ${d.catalogError}` : ""}（现在没有活的常驻会话，下轮建会话时会再取一次 SDK 官方目录）`;
+}
+
 /** 建好会话后白拿一次官方档位目录（免模型调用），拿到就盖掉 local_storage 的推断值 */
 async function refreshCatalog(session: any): Promise<void> {
 	if (catalogViaSdk) return;
@@ -1098,8 +1112,10 @@ function streamCodebuddy(
 					try {
 						res = await sdkSendTurn(held.handle, payload, row => tr.onRow(row), options?.signal, timeoutSec * 1000);
 					} catch (e) {
-						// 只有硬超时会到这里（stream 里的业务错已被 sdkSendTurn 归到 thrown）
-						if (output.content.length > 0 || tr.stats.rows > 0) {
+						// 只有硬超时会到这里（stream 里的业务错已被 sdkSendTurn 归到 thrown）。
+						// 能不能回退只看“有没有可见产出”：cbc 几十毫秒就会先报 system/init 与 usage_update 行，
+						// 拿 rows 当条件等于这条回退路径永远走不到
+						if (output.content.length > 0) {
 							dropHeld("超时且已有输出");
 							throw Error(`cbc 常驻会话超时（${timeoutSec}s），且已吐出部分内容，本轮中止`);
 						}
@@ -1119,7 +1135,8 @@ function streamCodebuddy(
 							allowTools: tools.map(t => `${PREFIX}${t.name}`),
 							mcpFile,
 							cwd: process.cwd(),
-							timeoutSec,
+							// 回退那次给独立预算：常驻都等满了 timeout，再拿同一个值去卡单次等于必定再超时
+							timeoutSec: Math.max(timeoutSec, 60),
 							signal: options?.signal,
 							output,
 							stream,
@@ -1204,7 +1221,9 @@ function streamCodebuddy(
 			if (aborted) output.errorMessage = "已中断";
 			lastError = output.errorMessage ?? "unknown";
 			if (!aborted && /context|too long|maximum context|超出/i.test(output.errorMessage ?? "")) {
-				output.errorMessage = `上下文超限（当前档 ${physical} 窗口 ${model.contextWindow}，可用 /cbc window 改）：${output.errorMessage}`;
+				// 不能读 try 里的局部变量：错如果在它们声明前就抛了，这里会撞 TDZ，连 error 事件都推不出去
+				const cur = selectedModel();
+				output.errorMessage = `上下文超限（当前档 ${cur} 窗口 ${model.contextWindow}；要改去 ${SETTINGS_FILE} 写 "window": {"${cur}": <token 数>}）：${output.errorMessage}`;
 			}
 			stream.push({ type: "error", reason: output.stopReason as "aborted" | "error", error: output });
 			stream.end();
@@ -1386,28 +1405,13 @@ function reportCredit(refresh = false): string {
 	const id = selectedModel();
 	const m = metaOf(id);
 	const rate = measuredRate(id);
-	const lines = [
+	return [
 		`本会话：${round2(sessionCredit)} credit / ${sessionCalls} 轮`,
 		`pi 账本（只算本扩展跑的）：累计 ${sum.total} credit · ${sum.calls} 轮 · 今日 ${sum.today}`,
-		`本机 cbc 全部会话：${local.total} credit（${local.sessions} 个会话档）`,
-	];
-	if (settings.budgetTotal) {
-		const left = round2(settings.budgetTotal - local.total);
-		const pct = Math.min(100, Math.round((local.total / settings.budgetTotal) * 100));
-		lines.push(`总额度 ${settings.budgetTotal} · 已用 ${local.total}（${pct}%）· 剩 ${left}`);
-		if (rate.perTurn && left > 0) {
-			const turns = left / rate.perTurn;
-			lines.push(`按近 ${rate.rows} 轮实测均值 ${rate.perTurn} credit/轮，约还能跑 ${turns > 999 ? ">999" : Math.floor(turns)} 轮`);
-		}
-		lines.push("「已用」只统计本机 cbc 会话档；在其他机器或入口花的算不到");
-	} else {
-		lines.push("cbc 不开放账户级剩余额度，所以不再要求填总额度；只看已用。真要显示剩余，在 " + SETTINGS_FILE + " 里写 budgetTotal");
-	}
-	lines.push(
+		`本机 cbc 全部会话：${local.total} credit（${local.sessions} 个会话档；别的机器或入口花的算不到）`,
 		`当前档 ${id}${m?.credit != null ? ` 倍率 x${m.credit}` : ""}${rate.perTurn != null ? ` · 实测 ${rate.perTurn} credit/轮${rate.per1k != null ? `、${rate.per1k} credit/1K 未命中 input` : ""}（近 ${rate.rows} 轮）` : ""}`,
-	);
-	lines.push("cbc 不暴露剩余额度与上限（CLI 参数 / stream-json 元数据 / ACP usage / SDK Options 都查过）；耗尽报错带 used X/Y credits（14012/14022），本扩展原样透传");
-	return lines.join("\n");
+		"cbc 不开放账户级额度与上限，所以只统计已用、不做拦截；额度耗尽时报错里的 used X/Y credits 会原样透传",
+	].join("\n");
 }
 
 async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Promise<string | null> {
@@ -1438,19 +1442,21 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 		return `effort = ${arg}`;
 	}
 
-	if (sub === "timeout" || sub === "images" || sub === "budget" || sub === "lean" || sub === "window") {
+	if (sub === "budget") {
+		return "额度拦截与总额度设定已移除：cbc 没有账户级额度接口，任何「剩多少」都是假数。本包只统计已用（/cbc credit）；真要查余额去 CodeBuddy 自己的页面。";
+	}
+
+	if (sub === "timeout" || sub === "images" || sub === "lean" || sub === "window") {
 		// 这些开关已从设置面移除，只保留 settings.json 的文件级覆盖通道
 		const hint: Record<string, string> = {
 			timeout: `"timeoutSec": ${settings.timeoutSec ?? 180}`,
 			images: `"images": ${settings.images === false ? "true" : "false"}`,
-			budget: `"budgetTotal": ${settings.budgetTotal ?? 14000}`,
 			lean: `"lean": ${settings.lean === false ? "true" : "false"}`,
 			window: `"window": {"${selectedModel()}": 400000}`,
 		};
 		const now: Record<string, string> = {
 			timeout: `当前生效：单轮超时 ${settings.timeoutSec ?? 180}s`,
 			images: `当前生效：图片附带 ${settings.images === false ? "手工关闭" : "开启（并按目录 supportsImages 自动判定）"}`,
-			budget: `当前生效：总额度 ${settings.budgetTotal ? `${settings.budgetTotal}cr（cbc 不开放账户级余量，这个值只是你自己填的）` : "未设，只显示已用"}`,
 			lean: `当前生效：注入剥离 ${settings.lean === false ? "关闭（保留 cbc 原行为）" : "开启"}`,
 			window: `当前生效：窗口覆盖 ${Object.keys(settings.window ?? {}).length} 条，无覆盖时用目录值`,
 		};
@@ -1490,7 +1496,7 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 			const shown = Object.entries(info).map(([k, v]) => `${k}=${typeof v === "object" ? JSON.stringify(v) : String(v)}`);
 			return [
 				`账号: ${shown.join(" · ")}`,
-				"说明：cbc 不开放账户级剩余额度，总额度只能 /cbc budget 手填或从耗尽报错回填；凭证类字段已在输出前剔除",
+				"说明：cbc 不开放账户级额度接口，只看已用（/cbc credit）；凭证类字段已在输出前剔除",
 				`本机累计: ${round2(scanLocalCredit().total)}cr / ${scanLocalCredit().sessions} 个会话档`,
 			].join("\n");
 		} catch (e) {
@@ -1552,8 +1558,9 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 			`node: ${process.execPath}`,
 			`settings: ${SETTINGS_FILE}`,
 			`账本: ${LEDGER}`,
-			`effort: ${settings.effort ?? "auto"} · 超时: ${settings.timeoutSec ?? 180}s · 图片: ${settings.images === false ? "off" : "on"} · 剥离: ${settings.lean === false ? "off" : "on"} · 总额度: ${settings.budgetTotal ?? "未设（只显示已用）"}`,
+			`effort: ${settings.effort ?? "auto"} · 超时: ${settings.timeoutSec ?? 180}s · 图片: ${settings.images === false ? "off" : "on"} · 剥离: ${settings.lean === false ? "off" : "on"}`,
 			`窗口: ${selectedModel()} 生效 ${effectiveBudget(selectedModel()).window}（来源 ${effectiveBudget(selectedModel()).src}）· 手工覆盖 ${Object.keys(settings.window ?? {}).length} 条`,
+			!Object.keys(discovered.meta).length ? "本机还没有模型目录（未登录过 cbc）：现在窗口一律取保守值 200K，登录并跑一轮后会自动刷成官方目录值（需要时手动 /cbc doctor 重看）" : "",
 			lastNote ? `最近动作: ${lastNote}` : "",
 			discovered.error ? `注意: ${discovered.error}` : "",
 			lastError ? `上次错误: ${lastError.slice(0, 200)}` : "",
@@ -1573,49 +1580,51 @@ function updateStatus(ctx: { ui: { setStatus(key: string, text?: string): void }
 	const id = selectedModel();
 	const cr = metaOf(id)?.credit;
 	let tail = `${settings.transport === "cli" ? "cli" : "sdk"} · ${round2(sessionCredit)}cr/${sessionCalls}轮`;
-	if (settings.budgetTotal) {
-		const left = round2(settings.budgetTotal - scanLocalCredit().total);
-		tail += ` · 余 ${left}/${settings.budgetTotal}`;
-	}
 	ctx.ui.setStatus("codebuddy", `cbc ${id}${cr != null ? ` x${cr}` : ""} · ${tail}`);
+}
+
+/** 明细行里那串数字压短：3.8K漏 / 3.1K中 → 104出 */
+function kfmt(n: number | undefined): string {
+	const v = n ?? 0;
+	return v >= 1000 ? `${(v / 1000).toFixed(1)}K` : String(v);
+}
+
+function rateTag(id: string): string {
+	const r = measuredRate(id);
+	return r.perTurn != null ? ` 实测${r.perTurn}cr/轮` : "";
+}
+
+/** 只读页：pi 只有 select 可用，所以正文照摊，末尾给一个真的「返回」项 */
+async function showPage(ctx: ExtensionCommandContext, title: string, lines: string[]): Promise<void> {
+	await ctx.ui.select(title, [...lines.map(l => `  ${l}`), "↩ 返回"]);
 }
 
 async function cbcMenu(ctx: ExtensionCommandContext): Promise<void> {
 	for (;;) {
-		const sum = ledgerSum();
 		const cur = selectedModel();
-		const choice = await ctx.ui.select(
-			`CodeBuddy CLI · ${discovered.version ?? "未探测到"} · 当前 ${cur}`,
-			[
-				`额度与最近轮次：本会话 ${round2(sessionCredit)}cr · 本机累计 ${sum.total}cr`,
-				`选档位：${cur}`,
-				`effort：${settings.effort ?? "auto（跟随 pi thinking）"}`,
-				`通道：${settings.transport === "cli" ? "单次 cbc --print" : "agent-sdk 常驻会话"}`,
-				"自检与账号",
-			],
-		);
+		const m = metaOf(cur);
+		const sum = ledgerSum();
+		const title =
+			`cbc · ${cur}${m?.credit != null ? ` x${m.credit}` : ""} · ${settings.transport === "cli" ? "cli" : "sdk"} · ` +
+			`本会话 ${round2(sessionCredit)}cr/${sessionCalls}轮 · 累计 ${sum.total}cr`;
+		const choice = await ctx.ui.select(title, ["换档位", "推理强度", "传输通道", "诊断与账号"]);
 		if (choice == null) return;
 
-		if (choice.startsWith("额度")) {
-			const rows = ledgerTail(8);
-			const detail = rows.length
-				? rows.reverse().map(r => `${new Date(r.ts).toLocaleTimeString()} ${r.model} ${r.credit}cr 未命中${r.in}/命中${r.cacheRead || 0}/出${r.out} ${r.toolCalls}tool ${r.ms}ms ${r.transport ?? "cli"}${r.rebuild ? ` ←${r.rebuild}` : ""}`)
-				: ["账本为空"];
-			await ctx.ui.select("额度与最近轮次", [...reportCredit().split("\n"), "\u2500\u2500 \u6700\u8fd1 8 \u8f6e \u2500\u2500", ...detail]);
-			continue;
-		}
-
-		if (choice.startsWith("选档位")) {
+		if (choice === "换档位") {
 			if (!discovered.ids.length) {
 				ctx.ui.notify(discovered.error ?? "没有可选档位", "warning");
 				continue;
 			}
 			const pick = await ctx.ui.select(
-				"选 cbc 档位（按倍率升序）",
-				sortedModelIds().map(id => (id === cur ? "\u25b6 " : "  ") + modelLine(id)),
+				`档位（按倍率升序 · 目录来源 ${discovered.catalogSource ?? "local_storage"}）`,
+				sortedModelIds().map(id => (id === cur ? "▶ " : "  ") + modelLine(id) + rateTag(id)),
 			);
-			if (!pick) continue;
-			const id = pick.replace("\u25b6 ", "").trim().split(/\s+/)[0]!;
+			if (!pick || pick === "↩ 返回") continue;
+			const id = pick.replace("▶ ", "").trim().split(/\s+/)[0]!;
+			if (!discovered.ids.includes(id)) {
+				ctx.ui.notify(`没改：${id} 不在当前清单里`, "warning");
+				continue;
+			}
 			settings.model = id;
 			saveSettings(settings);
 			register();
@@ -1624,25 +1633,32 @@ async function cbcMenu(ctx: ExtensionCommandContext): Promise<void> {
 			continue;
 		}
 
-		if (choice.startsWith("effort")) {
+		if (choice === "推理强度") {
 			const allowed = metaOf(cur)?.efforts ?? [];
-			const opts = ["auto（跟随 pi thinking 档位）", ...EFFORT_ORDER.filter(e => !allowed.length || allowed.includes(e))];
-			const pick = await ctx.ui.select(`cbc 推理强度（${cur} 支持 ${allowed.length ? allowed.join("/") : "未标注"}）`, opts);
-			if (!pick) continue;
-			const v = pick.startsWith("auto") ? "auto" : pick;
+			const opts = ["auto", ...(allowed.length ? EFFORT_ORDER.filter(e => allowed.includes(e)) : EFFORT_ORDER)];
+			const pick = await ctx.ui.select(
+				`推理强度 · ${cur} ${allowed.length ? `支持 ${allowed.join(" / ")}` : "目录未标注可用值"} · 选不支持的值会被贴合到最近的一个`,
+				opts.map(o => (o === (settings.effort ?? "auto") ? `▶ ${o}` : `  ${o}`)).map(s => s.replace("auto", "auto（跟随 pi thinking）")),
+			);
+			if (!pick || pick === "↩ 返回") continue;
+			const v = pick.replace(/[▶\s]/g, "").replace(/（.*/, "");
 			settings.effort = v;
 			saveSettings(settings);
 			ctx.ui.notify(`effort = ${v}`, "info");
 			continue;
 		}
 
-		if (choice.startsWith("通道")) {
-			const pick = await ctx.ui.select("走哪条通道", [
-				"agent-sdk 常驻会话（默认，快、省，压缩/换档会自动重建）",
-				"单次 cbc --print（每轮重建上下文，慢，但最保守）",
-			]);
-			if (pick == null) continue;
-			const out = await cbcSubcommand(["transport", pick.startsWith("agent-sdk") ? "sdk" : "cli"], ctx);
+		if (choice === "传输通道") {
+			const now = settings.transport === "cli" ? "cli" : "sdk";
+			const pick = await ctx.ui.select(
+				"传输通道 · 切换会立即关掉当前常驻会话",
+				[
+					(now === "sdk" ? "▶ " : "  ") + "sdk：agent-sdk 常驻会话（默认，增量递送，压缩/换档自动重建）",
+					(now === "cli" ? "▶ " : "  ") + "cli：每轮一个 cbc --print 子进程（慢，但完全不累积状态）",
+				],
+			);
+			if (!pick || pick === "↩ 返回") continue;
+			const out = await cbcSubcommand(["transport", pick.includes("sdk") ? "sdk" : "cli"], ctx);
 			if (out) {
 				writeReport(out);
 				ctx.ui.notify(out, "info");
@@ -1650,46 +1666,60 @@ async function cbcMenu(ctx: ExtensionCommandContext): Promise<void> {
 			continue;
 		}
 
-		if (choice.startsWith("自检与账号")) {
-			const pick = await ctx.ui.select("自检与账号", [
-				"环境与自检（doctor）",
+		if (choice === "诊断与账号") {
+			const pick = await ctx.ui.select("诊断与账号", [
+				"用量汇总",
+				"最近 8 轮",
 				`常驻会话状态：${held ? `已建，递送 ${held.delivered} 条${heldDirty ? " · 待重建" : ""}` : "未建"}`,
-				"账号信息",
+				"环境与自检（doctor）",
+				"刷新档位目录",
+				"账号信息（约 10s）",
+				"────────",
 				"登录 cbc",
-				"登出 cbc（会连带干掉本机登录态）",
-				"重读模型目录",
+				"⚠ 登出 cbc（连带干掉本机登录态）",
 			]);
-			if (pick == null) continue;
-			if (pick.startsWith("环境与自检")) {
-				const out = await cbcSubcommand(["doctor"], ctx);
-				if (out) writeReport(out);
-				await ctx.ui.select("环境与自检", (out ?? "(无)").split("\n"));
+			if (pick == null || pick === "────────") continue;
+
+			if (pick === "用量汇总") {
+				await showPage(ctx, "用量", reportCredit().split("\n"));
+				continue;
+			}
+			if (pick === "最近 8 轮") {
+				const rows = ledgerTail(8).map(r => {
+					const t = new Date(r.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+					return `${t} ${r.transport ?? "cli"} ${r.credit}cr ${kfmt(r.in)}漏·${kfmt(r.cacheRead)}中→${kfmt(r.out)}出 ${r.ms / 1000}s ${r.stop}${r.rebuild ? ` ←${r.rebuild}` : ""}`;
+				});
+				await showPage(ctx, "最近 8 轮（新→旧）", rows.length ? rows : ["账本为空"]);
 				continue;
 			}
 			if (pick.startsWith("常驻会话状态")) {
 				const out = (await cbcSubcommand(["session"], ctx)) ?? "拿不到会话状态";
 				writeReport(out);
-				await ctx.ui.select("常驻会话状态", out.split("\n"));
+				await showPage(ctx, "常驻会话状态", out.split("\n"));
 				continue;
 			}
-			if (pick === "账号信息") {
+			if (pick.startsWith("环境与自检")) {
+				const out = await cbcSubcommand(["doctor"], ctx);
+				if (out) writeReport(out);
+				await showPage(ctx, "环境与自检", (out ?? "(无)").split("\n"));
+				continue;
+			}
+			if (pick === "刷新档位目录") {
+				const msg = await refreshCatalogNow();
+				updateStatus(ctx);
+				ctx.ui.notify(msg, "info");
+				continue;
+			}
+			if (pick.startsWith("账号信息")) {
 				const out = (await cbcSubcommand(["account"], ctx)) ?? "拿不到账号信息";
 				writeReport(out);
-				await ctx.ui.select("账号", out.split("\n"));
+				await showPage(ctx, "账号", out.split("\n"));
 				continue;
 			}
-			if (pick.startsWith("登录") || pick.startsWith("登出")) {
+			if (pick.startsWith("登录") || pick.startsWith("⚠ 登出")) {
 				const out = (await cbcSubcommand([pick.startsWith("登录") ? "login" : "logout"], ctx)) ?? "没动作";
 				writeReport(out);
 				ctx.ui.notify(out, "info");
-				continue;
-			}
-			if (pick.startsWith("重读模型目录")) {
-				const d = await discover();
-				register();
-				updateStatus(ctx);
-				const msg = d.error ?? `可选 ${d.ids.length} 档 · 目录 ${Object.keys(d.meta).length} 条${d.catalogError ? ` · ${d.catalogError}` : ""}`;
-				ctx.ui.notify(msg, d.error || d.catalogError ? "warning" : "info");
 				continue;
 			}
 			continue;

@@ -7,7 +7,7 @@
 ## 装
 
 ```bash
-pi install git:github.com/Young143l/pi-codebuddy@v2.0.0
+pi install git:github.com/Young143l/pi-codebuddy@v2.1.0
 ```
 
 需要 node ≥ 20 和能访问 npm registry。依赖 `@tencent-ai/agent-sdk` 自带一份完整的 CodeBuddy CLI（约 264MB），**所以你不必再单独装 `@tencent-ai/codebuddy-code`**——本包只用自带那份，版本跟 SDK 一起钉死。
@@ -30,7 +30,7 @@ cd ~/.pi/agent/git/github.com/Young143l/pi-codebuddy && npm run smoke
 
 | 命令 | 作用 |
 |---|---|
-| `/cbc` | 菜单（5 行） |
+| `/cbc` | 菜单：换档位 / 推理强度 / 传输通道 / 诊断与账号（动态值只出现在标题行，选项文本保持稳定） |
 | `/cbc model [id]` | 列档位（带倍率、窗口、是否支持工具与图片）/ 切档 |
 | `/cbc effort [low\|high\|max\|auto]` | 推理强度。`auto` 跟随 pi 的 thinking，并按该档 `supportedEfforts` 钳制 |
 | `/cbc transport [sdk\|cli]` | 通道：常驻会话 / 每轮一个子进程 |
@@ -65,12 +65,12 @@ cd ~/.pi/agent/git/github.com/Young143l/pi-codebuddy && npm run smoke
 | `model` | `deepseek-v4.1-flash` | 物理档位（正常走 `/cbc model`） |
 | `effort` | `auto` | 推理强度 |
 | `transport` | `sdk` | 通道 |
-| `timeoutSec` | 180 | 单轮硬超时，到点回退单次通道 |
+| `timeoutSec` | 180 | 单轮硬超时；到点回退单次通道，回退那次至少给 60s |
 | `images` | `true` | 置 `false` 则任何情况下都不递图；否则按目录 `supportsImages` 自动判定 |
 | `lean` | `true` | 置 `false` 则保留 cbc 自己的注入（实测每轮多约 1.6 万 token） |
 | `window` / `maxOutput` | 空 | 按档覆盖上下文窗口与输出钳位，优先于目录值 |
-| `budgetTotal` | 未设 | cbc 不开放账户级余量，填了才显示"剩多少" |
-| `sdkPath` | 自动 | 指定 SDK 入口（`bin` 字段已废弃，外部 cbc 不再参与） |
+| `extraEnv` | 空 | 额外塞给子进程的环境变量 |
+| `sdkPath` | 自动 | 指定 SDK 入口。`bin` 与 `budgetTotal` 已废弃（外部 cbc 不参与、总额度不再统计），读到也忽略 |
 
 调试产物也在 `~/.cache/pi-cbc/`：`usage.jsonl` 每轮一行（含通道与重建原因）、`runs/<id>/` 保留 1 小时的 `tools.json` / `mcp.json` / `calls.jsonl` / `sizes.json`、`catalog-sdk.json` 是从 SDK 拿到的官方档位目录。**注意 `runs/` 里落的是你真实的工具入参与提示词，别提交进 git，要清就 `rm -rf ~/.cache/pi-cbc/runs`。**
 
@@ -100,7 +100,7 @@ pi install ./            # 本地目录安装不会自动装依赖，所以上�
 
 ## 限制
 
-- cbc 没有账户级剩余额度接口（CLI 参数、stream-json 元数据、ACP usage、SDK `AccountInfo` 都查过），所以只显示已用，不做拦截
+- cbc 没有账户级剩余额度接口（CLI 参数、stream-json 元数据、ACP usage、SDK `AccountInfo` 都查过），所以只统计已用、不做拦截；2.1.0 起连手填总额度一并去掉
 - `@tencent-ai/agent-sdk` 是 Preview（`unstable_v2_*`），`SessionOptions` 的类型声明落后于运行时；用法按实测写死，版本钉在 `0.3.313`
 - 常驻会话自己攒历史，pi 侧的改动它不知道。真出现重复调用或编造工具结果，`/cbc transport cli` 切回单次通道
 - Windows 路径与进程终止分支已按平台写，但**未在真机 Windows 上实测**
