@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.0 - 2026-12-14
+
+不再使用外部安装的 `cbc`：CodeBuddy CLI 随包自带，朋友零前置。
+
+- **只用包内 CLI**。`@tencent-ai/agent-sdk` 本身就带一份完整的 `@tencent-ai/codebuddy-code`（2.191.1，入口 `cli/bin/codebuddy`），本包固定用它；`PATH` / fnm / homebrew 那套探测全部删掉，`settings.bin` 废弃。好处是版本跟 SDK 一起 pin，行为唯一，不需要事先 `npm i -g @tencent-ai/codebuddy-code`。没登录过在 pi 里跑 `/cbc login` 即可。
+- CLI 启动方式改成 `process.execPath + 入口脚本`，不依赖 shebang 与 `.cmd` 包装。
+- Windows 修正：`PATH` 按 `path.delimiter` 切（已删），`detached` 与负 PID 进程组终止仅在非 win32 使用。仍未在真机 Windows 上实测，有问题开 issue。
+- 删掉 `loadSdk` 里指向 `/tmp` 的开发机候选与 `PI_CBC_DEV_SDK` 后门；SDK 路径只由 `settings.sdkPath` 覆盖。
+- 新增 `scripts/smoke.mjs`：`npm run smoke` 六项零额度自检（包内 CLI 在位 / `--version` / `--help` 档位清单 / MCP shim 握手与工具面 / SDK 入口 / 官方档位目录）。没登录时最后一项只 WARN。
+- 新增 `.github/workflows/ci.yml`（`npm ci` + `npm run smoke`）、`LICENSE`（MIT）、提交 `package-lock.json` 固定间接依赖。
+
 ## 1.1.0 - 2026-12-14
 
 设置面精简，代码约 −170 行。默认值写定，需要人选的只留四件事。

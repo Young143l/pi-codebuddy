@@ -1,0 +1,27 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  smoke:
+    name: 零额度自检
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      # 包内自带一份完整的 CodeBuddy CLI（约 264MB），所以这一步比较慢
+      - name: 装依赖
+        run: npm ci
+
+      - name: 自检（不调模型、不花额度）
+        run: npm run smoke

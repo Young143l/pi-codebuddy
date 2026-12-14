@@ -17,7 +17,8 @@
  * 运行时确实会转发给 transport（见 lib/session.js），这里按运行时能力用。
  */
 
-import { dirname } from "node:path";
+import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export interface SdkOptions {
@@ -48,26 +49,55 @@ export function sdkLoadedPath(): string | null {
 	return sdkPath;
 }
 
-/** 松散扩展文件（~/.pi/agent/extensions/）解析不到包目录，所以按候选路径逐个试 */
+/** 本文件在 <pkg>/extensions/lib/，依赖在 <pkg>/node_modules */
+function selfDir(): string {
+	try {
+		return dirname(fileURLToPath(import.meta.url));
+	} catch {
+		return "";
+	}
+}
+
+function sdkCandidates(homedir: string, override?: string): string[] {
+	const here = selfDir();
+	const root = sdkPath ? dirname(dirname(sdkPath)) : "";
+	return [
+		override,
+		here ? join(here, "..", "..", "node_modules", "@tencent-ai/agent-sdk", "lib", "index.js") : "",
+		root ? join(root, "lib", "index.js") : "",
+		join(homedir, ".pi", "agent", "npm", "node_modules", "@tencent-ai/agent-sdk", "lib", "index.js"),
+		"@tencent-ai/agent-sdk",
+	].filter(Boolean) as string[];
+}
+
+/** SDK 包根目录候选（用来找包内那份 CLI） */
+function sdkRoots(homedir: string, override?: string): string[] {
+	const here = selfDir();
+	const out: string[] = [];
+	if (override) out.push(existsSync(override) ? dirname(dirname(override)) : override);
+	if (sdkPath) out.push(dirname(dirname(sdkPath)));
+	if (here) out.push(join(here, "..", "..", "node_modules", "@tencent-ai/agent-sdk"));
+	out.push(join(homedir, ".pi", "agent", "npm", "node_modules", "@tencent-ai/agent-sdk"));
+	return out.filter(Boolean);
+}
+
+/**
+ * 包自带的 CodeBuddy CLI（就是 @tencent-ai/codebuddy-code，入口 `cli/bin/codebuddy`）。
+ * 本包不探测也不用系统装的 cbc：版本跟 SDK 一起 pin，行为唯一。
+ * 返回用 node 直接跑入口，呡开 shebang 与 .cmd，Windows 同样能用。
+ */
+export function bundledCli(homedir: string, override?: string): { entry: string; command: string; baseArgs: string[] } | null {
+	for (const root of sdkRoots(homedir, override)) {
+		const entry = join(root, "cli", "bin", "codebuddy");
+		if (existsSync(entry)) return { entry, command: process.execPath, baseArgs: [entry] };
+	}
+	return null;
+}
+
 export async function loadSdk(homedir: string, override?: string): Promise<{ mod?: any; error?: string; path?: string }> {
 	if (sdkModule) return { mod: sdkModule, path: sdkPath ?? undefined };
 	if (sdkError) return { error: sdkError };
-	// 装成 pi 包时本文件在 <pkg>/extensions/lib/，依赖在 <pkg>/node_modules
-	let selfDir = "";
-	try {
-		selfDir = dirname(fileURLToPath(import.meta.url));
-	} catch {
-		selfDir = "";
-	}
-	const candidates = [
-		override,
-		"@tencent-ai/agent-sdk",
-		selfDir ? `${selfDir}/../../node_modules/@tencent-ai/agent-sdk/lib/index.js` : "",
-		selfDir ? `${selfDir}/../node_modules/@tencent-ai/agent-sdk/lib/index.js` : "",
-		`${homedir}/.pi/agent/npm/node_modules/@tencent-ai/agent-sdk/lib/index.js`,
-		// 开发机兼容：没装包时拿本地探针那份，PI_CBC_DEV_SDK=0 关掉
-		process.env.PI_CBC_DEV_SDK === "0" ? "" : "/tmp/cbc-sdk-probe/node_modules/@tencent-ai/agent-sdk/lib/index.js",
-	].filter(Boolean) as string[];
+	const candidates = sdkCandidates(homedir, override);
 	const errs: string[] = [];
 	for (const c of candidates) {
 		try {

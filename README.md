@@ -1,67 +1,111 @@
 # pi-codebuddy
 
-把 CodeBuddy CLI（`cbc`）接成 pi 的模型供应商。pi 照旧跑 agent 循环、执行工具、下发系统提示词；cbc 只负责出词，通过官方 `@tencent-ai/agent-sdk` 的常驻会话出，工具全部由 pi 执行。
+把 CodeBuddy CLI 接成 [pi](https://github.com/badlogic/pi-mono) 的模型供应商：**pi 负责 agent 循环、工具执行和系统提示词，cbc 只负责出词**。`/model` 里只出现一个入口 `codebuddy/cbc`，具体档位、推理强度、传输通道都在 `/cbc` 里调。
 
-`/model` 里只出现一个入口 `codebuddy/cbc`，需要人选的只有四件事：档位、推理强度、通道、账号。其余默认值写定（真要改，在 `~/.cache/pi-cbc/settings.json` 里写对应字段）。
+不反代 cbc 的网关，不读也不导出你的登录凭证。工具（read / bash / edit / grep…）全部由 pi 执行，cbc 侧一个工具都不会真跑。
 
-## 装之前
-
-- 本机已装并能用 `cbc`（`@tencent-ai/codebuddy-code`），且已登录。本包不读、不导出你的凭证，也不走 cbc 的网关做反代。
-- 依赖 `@tencent-ai/agent-sdk` 自带一整套 CLI，约 264MB，装在 pi 的包目录里。
-
-## 安装
+## 装
 
 ```bash
-pi install git:github.com/Young143l/pi-codebuddy@v1.0.1
-pi --list-models | grep codebuddy   # 应该看到 codebuddy cbc
+pi install git:github.com/Young143l/pi-codebuddy@v2.0.0
 ```
 
-装完在 pi 里 `/model` 选 `codebuddy/cbc`，或直接 `pi --model codebuddy/cbc`。
+需要 node ≥ 20 和能访问 npm registry。依赖 `@tencent-ai/agent-sdk` 自带一份完整的 CodeBuddy CLI（约 264MB），**所以你不必再单独装 `@tencent-ai/codebuddy-code`**——本包只用自带那份，版本跟 SDK 一起钉死。
+
+装完自检（不调模型、不花额度）：
+
+```bash
+cd ~/.pi/agent/git/github.com/Young143l/pi-codebuddy && npm run smoke
+```
+
+六项 PASS 就可用；最后一项 WARN 只代表本机没登录过，见下一步。
 
 ## 用
 
+```
+/cbc login          首次：把登录 URL 打给你，浏览器扫一下（有系统 cbc 登录态则直接可用）
+/model              选 codebuddy/cbc
+/cbc                菜单：额度与最近轮次 / 选档位 / effort / 通道 / 自检与账号
+```
+
 | 命令 | 作用 |
 |---|---|
-| `/cbc` | 菜单 5 行：额度与最近轮次 / 选档位 / effort / 通道 / 自检与账号 |
-| `/cbc model <id>` | 选具体档位（默认 `deepseek-v4.1-flash`） |
-| `/cbc effort <low\|high\|max\|auto>` | 推理强度，`auto` 跟随 pi 的 thinking，并按该档支持的强度钳制 |
-| `/cbc transport <sdk\|cli>` | 通道：常驻会话 / 每轮一个 `cbc --print` 子进程 |
-| `/cbc credit` | 本会话与本机累计额度、最近轮次明细 |
-| `/cbc session` | 常驻会话状态：会话 id、递送到第几条、上次重建原因 |
-| `/cbc doctor` | 环境与自检（含窗口生效值与被取消项的当前值） |
-| `/cbc account` / `login` / `logout` | 账号信息、登录、登出（登出两道确认，会连带清掉本机 cbc 的登录态） |
+| `/cbc` | 菜单（5 行） |
+| `/cbc model [id]` | 列档位（带倍率、窗口、是否支持工具与图片）/ 切档 |
+| `/cbc effort [low\|high\|max\|auto]` | 推理强度。`auto` 跟随 pi 的 thinking，并按该档 `supportedEfforts` 钳制 |
+| `/cbc transport [sdk\|cli]` | 通道：常驻会话 / 每轮一个子进程 |
+| `/cbc credit` | 本会话与本机累计额度、当前档实测单价 |
+| `/cbc session` | 常驻会话状态：会话 id、递送到第几条、上次重建原因、目录来源 |
+| `/cbc account` / `login` / `logout` | 账号信息、登录、登出（登出要两道确认，会连带清掉本机 cbc 的登录态） |
+| `/cbc doctor` | 自检：包内 CLI 路径与版本、档位数、通道、shim、生效窗口 |
 
-调试产物在 `~/.cache/pi-cbc/`：`settings.json`、`usage.jsonl`（每轮一行）、`runs/<id>/`（递出去的 tools.json / mcp.json / 调用记录 / prompt 字节数）、`catalog-sdk.json`（从 SDK 拿到的官方档位目录）。
-
-## 没有 UI 的字段（只能改 settings.json）
-
-这些从设置面取消了入口，但字段仍会被读：写了就覆盖默认值，下一轮生效。
-
-| 字段 | 默认 | 作用 |
-|---|---|---|
-| `timeoutSec` | 180 | 单轮硬超时，到点回退单次通道 |
-| `images` | true | 置 false 则任何情况下都不递图 |
-| `lean` | true | 置 false 则保留 cbc 自己的注入（实测每轮多约 1.6 万 token） |
-| `window` / `maxOutput` | 空 | 按档覆盖上下文窗口与输出钳位，优先于目录值 |
-| `budgetTotal` | 未设 | 填了才显示“剩多少”，否则只显示已用 |
-| `sdkPath` / `bin` / `extraEnv` | 自动 | 指定 SDK 入口、cbc 可执行文件、额外环境变量 |
+默认档位 `deepseek-v4.1-flash`（倍率 x0.11），默认 effort `auto`，默认走常驻会话。
 
 ## 两条通道
 
-默认 `sdk`：一个 cbc 会话常驻，首轮把 pi 的完整上下文推过去，之后只递增量（工具结果、新消息）。pi 侧一压缩、一 fork、一改分支、一换模型，就关掉重建。
+`sdk`（默认）：一个 cbc 会话常驻，首轮把 pi 的完整上下文推过去，之后只递增量（工具结果、新消息）。pi 侧一压缩、一 fork、一改分支、一换模型、一换档位，就关掉重建。
 
-`cli` 是回退通道，每轮一个 `cbc --print` 子进程、全量重放。SDK 拉不起来或本轮超时时自动走它。
+`cli`：每轮重新起一个子进程，全量重放。慢，但不累积任何状态。SDK 拉不起来或本轮超时时会自动回退到它。
 
-同任务 4 轮实测（cbc 2.191.1，`deepseek-v4.1-flash`，effort auto）：
+同任务实测（自带 CLI 2.191.1，`deepseek-v4.1-flash`，effort auto）：
 
 | 通道 | 合计 credit | 单轮耗时 |
 |---|---|---|
-| sdk | 0.20 | 1.3 / 2.3 / 2.5 / 3.2 s |
+| sdk | 0.20 | 3.2 / 2.5 / 2.2 / 1.3 s |
 | cli | 0.53 | 3.5 / 4.2 / 4.9 / 5.9 s |
 
-## 已知限制
+命中率按 `cacheRead / 整段 prompt` 算：增量轮 95%，首次建立轮 38%，单次通道 88%。
 
-- cbc 没有账户级剩余额度接口，所以不设总额度也不做拦截：只看已用。状态显示从 1.1.0 起不再要 `/cbc budget`。
-- 常驻会话不接 `--max-cost-credits`（2.191.1 的主命令不认这个参数），所以只做显示与提醒，不做硬拦。
-- `@tencent-ai/agent-sdk` 是 Preview（`unstable_v2_*`），`SessionOptions` 的类型声明落后于运行时；本包按实测行为写死了用法，pin 在 `0.3.313`。
-- cbc 自己攒历史，pi 侧的改动它不知道。长任务里如果出现重复调用或编造工具结果，`/cbc transport cli` 切回单次通道。
+## 没有 UI 的设置字段
+
+只有一处入口：`~/.cache/pi-cbc/settings.json`。写了就覆盖默认值，下一轮生效；不写就用默认。
+
+| 字段 | 默认 | 作用 |
+|---|---|---|
+| `model` | `deepseek-v4.1-flash` | 物理档位（正常走 `/cbc model`） |
+| `effort` | `auto` | 推理强度 |
+| `transport` | `sdk` | 通道 |
+| `timeoutSec` | 180 | 单轮硬超时，到点回退单次通道 |
+| `images` | `true` | 置 `false` 则任何情况下都不递图；否则按目录 `supportsImages` 自动判定 |
+| `lean` | `true` | 置 `false` 则保留 cbc 自己的注入（实测每轮多约 1.6 万 token） |
+| `window` / `maxOutput` | 空 | 按档覆盖上下文窗口与输出钳位，优先于目录值 |
+| `budgetTotal` | 未设 | cbc 不开放账户级余量，填了才显示"剩多少" |
+| `sdkPath` | 自动 | 指定 SDK 入口（`bin` 字段已废弃，外部 cbc 不再参与） |
+
+调试产物也在 `~/.cache/pi-cbc/`：`usage.jsonl` 每轮一行（含通道与重建原因）、`runs/<id>/` 保留 1 小时的 `tools.json` / `mcp.json` / `calls.jsonl` / `sizes.json`、`catalog-sdk.json` 是从 SDK 拿到的官方档位目录。**注意 `runs/` 里落的是你真实的工具入参与提示词，别提交进 git，要清就 `rm -rf ~/.cache/pi-cbc/runs`。**
+
+## 实现要点
+
+```
+pi  ──streamSimple──▶  包内 CodeBuddy CLI（--print --input-format stream-json）
+ ▲                              │  系统提示词 = pi 的，cbc 内置工具全关
+ │  tool_use                    │
+ └──── MCP shim ◀───────────────┘   tools/call 只记录不执行
+```
+
+- pi 的活动工具通过一个无依赖的 MCP stdio shim 暴露给 cbc（`mcp__pi__*`），必须 `alwaysLoad: true` 才会进模型可见的工具面
+- 记账按官方 `turnUsage` 协议：stage 事件按 `(requestId, stage.id)` 覆盖归集，snapshot 与 result 同事实，`creditStatus:"unknown"` 不当 0
+- cbc 报的 `input_tokens` 包含已命中缓存的部分，本包会减掉 `cache_read_input_tokens` 再交给 pi（否则 pi 的命中率面板与上下文估计都翻倍）
+- 常驻会话没有 reset 接口，所以 pi 侧任何上下文变化都靠"关掉重建"
+
+## 开发
+
+```bash
+git clone git@github.com:Young143l/pi-codebuddy.git
+cd pi-codebuddy && npm install && npm run smoke
+pi install ./            # 本地目录安装不会自动装依赖，所以上一步的 npm install 不能省
+```
+
+发版：改代码 → `npm run smoke` → 提 `CHANGELOG.md` 与 `package.json` 版本 → `git tag vX.Y.Z && git push origin main vX.Y.Z` → `pi install git:github.com/Young143l/pi-codebuddy@vX.Y.Z`。
+
+## 限制
+
+- cbc 没有账户级剩余额度接口（CLI 参数、stream-json 元数据、ACP usage、SDK `AccountInfo` 都查过），所以只显示已用，不做拦截
+- `@tencent-ai/agent-sdk` 是 Preview（`unstable_v2_*`），`SessionOptions` 的类型声明落后于运行时；用法按实测写死，版本钉在 `0.3.313`
+- 常驻会话自己攒历史，pi 侧的改动它不知道。真出现重复调用或编造工具结果，`/cbc transport cli` 切回单次通道
+- Windows 路径与进程终止分支已按平台写，但**未在真机 Windows 上实测**
+- 依赖体积 264MB（SDK 自带完整 CLI，不是复用你装的那份）
+
+## 许可
+
+MIT，见 `LICENSE`。

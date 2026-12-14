@@ -1,12 +1,27 @@
 {
 	"name": "pi-codebuddy",
-	"version": "1.1.0",
-	"description": "把 CodeBuddy CLI 当 pi 的模型供应商：pi 掌握工具与系统提示词，cbc 只出词",
-	"keywords": ["pi-package"],
+	"version": "2.0.0",
+	"description": "把 CodeBuddy CLI 当 pi 的模型供应商：pi 掌握工具与系统提示词，cbc 只出词；CLI 随包自带，零前置",
+	"keywords": ["pi-package", "codebuddy", "pi", "pi-extension", "provider"],
 	"license": "MIT",
 	"type": "module",
+	"engines": {
+		"node": ">=20"
+	},
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/Young143l/pi-codebuddy.git"
+	},
+	"bugs": {
+		"url": "https://github.com/Young143l/pi-codebuddy/issues"
+	},
+	"homepage": "https://github.com/Young143l/pi-codebuddy#readme",
 	"pi": {
 		"extensions": ["./extensions/codebuddy.ts"]
+	},
+	"scripts": {
+		"smoke": "node scripts/smoke.mjs",
+		"test": "node scripts/smoke.mjs"
 	},
 	"dependencies": {
 		"@tencent-ai/agent-sdk": "0.3.313"
@@ -15,5 +30,5 @@
 		"@earendil-works/pi-ai": "*",
 		"@earendil-works/pi-coding-agent": "*"
 	},
-	"files": ["extensions/", "README.md", "CHANGELOG.md"]
+	"files": ["extensions/", "scripts/", "README.md", "CHANGELOG.md", "LICENSE"]
 }

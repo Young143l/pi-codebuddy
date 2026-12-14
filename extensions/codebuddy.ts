@@ -53,7 +53,7 @@ import {
 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { createTranslator, type TurnStats } from "./lib/cbc-translate.ts";
-import { accountInfo, closeSdk, createSdkSession, loadSdk, sdkLoadedPath, sdkLogin, sdkLogout, sdkRawModels, sdkSendTurn, setShimArgs, type SdkHandle } from "./lib/cbc-sdk.ts";
+import { accountInfo, bundledCli, closeSdk, createSdkSession, loadSdk, sdkLoadedPath, sdkLogin, sdkLogout, sdkRawModels, sdkSendTurn, setShimArgs, type SdkHandle } from "./lib/cbc-sdk.ts";
 
 const PROVIDER = "codebuddy";
 const API = "codebuddy-cli";
@@ -89,6 +89,7 @@ interface CbcSettings {
 	window?: Record<string, number>;
 	maxOutput?: Record<string, number>;
 	images?: boolean;
+	/** 已废弃：本包只用 @tencent-ai/agent-sdk 自带的 CLI，读到也忽略 */
 	bin?: string;
 	/** false 则不注入 LEAN_ENV，用于对比 cbc 自带脚手架到底吃多少上下文 */
 	lean?: boolean;
@@ -155,21 +156,12 @@ let discovered: {
 // ---------------------------------------------------------------- cbc 定位与发现
 
 /** cbc 在 fnm 的 multishell PATH 里，那个目录按 shell 会话生成，不能只依赖 process.env.PATH */
-function resolveCbc(): string | null {
-	if (settings.bin && existsSync(settings.bin)) return settings.bin;
-	for (const dir of (process.env.PATH ?? "").split(":")) {
-		const p = join(dir, "cbc");
-		if (dir && existsSync(p)) return p;
-	}
-	const root = join(homedir(), ".local/state/fnm_multishells");
-	if (existsSync(root)) {
-		for (const d of readdirSync(root).sort().reverse()) {
-			const p = join(root, d, "bin", "cbc");
-			if (existsSync(p)) return p;
-		}
-	}
-	for (const p of ["/opt/homebrew/bin/cbc", "/usr/local/bin/cbc"]) if (existsSync(p)) return p;
-	return null;
+/**
+ * 只用包内那份 CodeBuddy CLI（@tencent-ai/agent-sdk 带的 cli/bin/codebuddy）。
+ * 外部装的 cbc 一律不参与：版本跟 SDK 一起 pin，朋友不需要预装任何东西。
+ */
+function bundledCbc(): { entry: string; command: string; baseArgs: string[] } | null {
+	return bundledCli(homedir());
 }
 
 function parseModelIds(help: string): string[] {
@@ -243,28 +235,28 @@ function readCatalog(): { meta: Record<string, CbcModelMeta>; storedAt: number |
 }
 
 async function discover(): Promise<typeof discovered> {
-	const bin = resolveCbc();
+	const cli = bundledCbc();
 	const cat = readCatalog();
-	if (!bin) {
+	if (!cli) {
 		discovered = {
 			ids: [],
 			version: null,
 			bin: null,
 			meta: cat.meta,
 			storedAt: cat.storedAt,
-			error: "找不到 cbc，确认 @tencent-ai/codebuddy-code 已全局安装",
+			error: "包内 CLI 没找到：@tencent-ai/agent-sdk 没装上（安装时装依赖失败或路径不对）。重跑 `pi install git:github.com/Young143l/pi-codebuddy@v2.0.0`，或在包目录里 `npm install && npm run smoke`",
 			catalogError: cat.error,
 		};
 		return discovered;
 	}
 	try {
-		const help = await spawnText(bin, ["--help"], process.cwd(), 20000);
+		const help = await spawnText(cli.command, [...cli.baseArgs, "--help"], process.cwd(), 20000);
 		const ids = parseModelIds(help);
-		const version = (await spawnText(bin, ["--version"], process.cwd(), 20000)).trim().split("\n")[0] ?? null;
+		const version = (await spawnText(cli.command, [...cli.baseArgs, "--version"], process.cwd(), 20000)).trim().split("\n")[0] ?? null;
 		discovered = {
 			ids,
 			version,
-			bin,
+			bin: cli.entry,
 			meta: cat.meta,
 			storedAt: cat.storedAt,
 			error: ids.length ? undefined : "--help 里没有模型清单，可能参数文法变了",
@@ -273,7 +265,7 @@ async function discover(): Promise<typeof discovered> {
 		// 选了个 cbc 已经不认识的档：直接挑回默认，不要默默跑在错的模型上
 		if (settings.model && ids.length && !ids.includes(settings.model)) settings.model = DEFAULT_MODEL;
 	} catch (e) {
-		discovered = { ids: [], version: null, bin, meta: cat.meta, storedAt: cat.storedAt, error: `探测失败: ${errText(e)}`, catalogError: cat.error };
+		discovered = { ids: [], version: null, bin: cli.entry, meta: cat.meta, storedAt: cat.storedAt, error: `探测失败: ${errText(e)}`, catalogError: cat.error };
 	}
 	if (!settings.model) settings.model = DEFAULT_MODEL;
 	return discovered;
@@ -281,7 +273,7 @@ async function discover(): Promise<typeof discovered> {
 
 function spawnText(bin: string, args: string[], cwd: string, timeoutMs: number): Promise<string> {
 	return new Promise((resolveP, reject) => {
-		const child = spawn(bin, args, { cwd, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+		const child = spawn(bin, args, { cwd, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] });
 		let out = "";
 		let err = "";
 		const timer = setTimeout(() => {
@@ -610,7 +602,8 @@ const RUNTIME_NOTES = [
 
 function killGroup(child: ReturnType<typeof spawn>, sig: NodeJS.Signals): void {
 	try {
-		if (child.pid) process.kill(-child.pid, sig);
+		// Windows 没有 POSIX 进程组，负 PID 直接 EINVAL；那边 spawn 的不是组长，只能杀子进程本身
+		if (process.platform !== "win32" && child.pid) process.kill(-child.pid, sig);
 		else child.kill(sig);
 	} catch {
 		try {
@@ -627,7 +620,7 @@ function errText(e: unknown): string {
 
 // 记账字段见 lib/cbc-translate.ts 的 TurnStats
 function runTurn(params: {
-	bin: string;
+	cli: { command: string; baseArgs: string[] };
 	modelId: string;
 	effort?: string;
 	systemPrompt: string;
@@ -676,9 +669,9 @@ function runTurn(params: {
 	];
 
 	return new Promise((resolveP, reject) => {
-		const child = spawn(params.bin, args, {
+		const child = spawn(params.cli.command, [...params.cli.baseArgs, ...args], {
 			cwd: params.cwd,
-			detached: true,
+			detached: process.platform !== "win32",
 			env: minimalEnv(),
 			stdio: ["pipe", "pipe", "pipe"],
 		});
@@ -945,8 +938,8 @@ function streamCodebuddy(
 		const runId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 		let runDir = "";
 		try {
-			const bin = resolveCbc();
-			if (!bin) throw Error(discovered.error ?? "找不到 cbc 可执行文件（/cbc doctor 看自检结果）");
+			const spec = bundledCbc();
+			if (!spec) throw Error(discovered.error ?? "包内 CLI 没找到（/cbc doctor 看自检结果）");
 
 			// /model 里只有一个 cbc 入口，物理档位从设置取；cbc 不认这个 id 就直接报错，不静默换
 			const physical = selectedModel();
@@ -1012,7 +1005,7 @@ function streamCodebuddy(
 				transportUsed = "cli";
 				rebuildWhy = "单次通道";
 				r = await runTurn({
-					bin,
+					cli: spec,
 					modelId: physical,
 					effort,
 					systemPrompt,
@@ -1032,7 +1025,7 @@ function streamCodebuddy(
 					// SDK 拉不起来（没装 / 路径变了）：本轮退回单次，不阻断对话
 					lastNote = `SDK 不可用，本轮回退单次：${loaded.error}`;
 					r = await runTurn({
-						bin,
+						cli: spec,
 						modelId: physical,
 						effort,
 						systemPrompt,
@@ -1117,7 +1110,7 @@ function streamCodebuddy(
 						// 会话卡死：本轮改用单次子进程，不把整轮弄失败
 						rebuildWhy = "超时回退";
 						r = await runTurn({
-							bin,
+							cli: spec,
 							modelId: physical,
 							effort,
 							systemPrompt,
@@ -1548,7 +1541,7 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 		const shim = join(SELF_DIR, "lib", "cbc-pi-tools.mjs");
 		const age = discovered.storedAt ? Math.round((Date.now() - discovered.storedAt) / 86400000) : null;
 		return [
-			`bin: ${discovered.bin ?? "(未找到)"}`,
+			`CLI: ${discovered.bin ? "包内入口" : "（包内 CLI 未找到）"} ${discovered.bin ?? ""} · 外部装的 cbc 不参与`,
 			`version: ${discovered.version ?? "?"}`,
 			`可选档: ${discovered.ids.length}（--help）· 目录条目 ${Object.keys(discovered.meta).length}${age != null ? ` · 缓存 ${age} 天前` : ""}`,
 			`当前档: ${modelLine(selectedModel())}`,
