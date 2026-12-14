@@ -7,7 +7,7 @@
 ## 装
 
 ```bash
-pi install git:github.com/Young143l/pi-codebuddy@v2.2.0
+pi install git:github.com/Young143l/pi-codebuddy@v2.3.0
 ```
 
 需要 node ≥ 20 和能访问 npm registry。依赖 `@tencent-ai/agent-sdk` 自带一份完整的 CodeBuddy CLI（约 264MB），**所以你不必再单独装 `@tencent-ai/codebuddy-code`**——本包只用自带那份，版本跟 SDK 一起钉死。
@@ -32,24 +32,25 @@ cd ~/.pi/agent/git/github.com/Young143l/pi-codebuddy && npm run smoke
 
 | 命令 | 作用 |
 |---|---|
-| `/cbc` | 菜单：换档位 / 推理强度 / 传输通道 / 诊断与账号（动态值只出现在标题行，选项文本保持稳定） |
-| `/cbc model [id]` | 列档位（带倍率、窗口、是否支持工具与图片）/ 切档 |
-| `/cbc effort [low\|high\|max\|auto]` | 推理强度。`auto` 跟随 pi 的 thinking，并按该档 `supportedEfforts` 钳制 |
+| `/cbc` | 菜单：换模型 / 传输通道 / 诊断与账号（动态值只出现在标题行，含实发强度） |
+| `/cbc model [id]` | 列可选模型（带倍率、窗口、是否支持工具与图片）/ 切换 |
 | `/cbc transport [sdk\|cli]` | 通道：常驻会话 / 每轮一个子进程 |
 | `/cbc credit` | 本会话与本机累计额度、当前档实测单价 |
 | `/cbc session` | 常驻会话状态：会话 id、递送到第几条、上次重建原因、目录来源 |
 | `/cbc account` / `login` / `logout` | 账号信息、登录、登出（登出要两道确认，会连带清掉本机 cbc 的登录态） |
-| `/cbc doctor` | 自检：包内 CLI 路径与版本、档位数、通道、shim、生效窗口 |
+| `/cbc doctor` | 自检：包内 CLI 路径与版本、可选模型数、通道、shim、生效窗口、强度对照 |
 
-默认档位 `deepseek-v4.1-flash`（倍率 x0.11），默认 effort `auto`，默认走常驻会话。
+默认模型 `deepseek-v4.1-flash`（倍率 x0.11），默认走常驻会话。**推理强度没有独立开关**：只跟随 pi 的 `/thinking`，该档不支持的强度自动贴合到最近的一个（`xhigh` / `max` 按档位能力开放，不支持的档在 `/thinking` 里根本不出现）。
 
 ## 两条通道
 
-`sdk`（默认）：一个 cbc 会话常驻，首轮把 pi 的完整上下文推过去，之后只递增量（工具结果、新消息）。pi 侧一压缩、一 fork、一改分支、一换模型、一换档位，就关掉重建。
+`sdk`（默认）：一个 cbc 会话常驻，首轮把 pi 的完整上下文推过去，之后只递增量（工具结果、新消息）。pi 侧一压缩、一 fork、一改分支、一换模型，就关掉重建。
 
 `cli`：每轮重新起一个子进程，全量重放。慢，但不累积任何状态。SDK 拉不起来或本轮超时时会自动回退到它。
 
-同任务实测（自带 CLI 2.191.1，`deepseek-v4.1-flash`，effort auto）：
+同任务实测（自带 CLI 2.191.1，`deepseek-v4.1-flash`，强度跟随 `/thinking`）：
+
+实测强度（同任务，`--thinking max` 与 `high`）：max 与 high 在增量轮上都只要 0.01–0.03 credit，首轮建会话 0.03–0.15。
 
 | 通道 | 合计 credit | 单轮耗时 |
 |---|---|---|
@@ -64,8 +65,7 @@ cd ~/.pi/agent/git/github.com/Young143l/pi-codebuddy && npm run smoke
 
 | 字段 | 默认 | 作用 |
 |---|---|---|
-| `model` | `deepseek-v4.1-flash` | 物理档位（正常走 `/cbc model`） |
-| `effort` | `auto` | 推理强度 |
+| `model` | `deepseek-v4.1-flash` | 用哪个 CodeBuddy 模型（正常走 `/cbc model`） |
 | `transport` | `sdk` | 通道 |
 | `timeoutSec` | 180 | 单轮硬超时；到点回退单次通道，回退那次至少给 60s |
 | `images` | `true` | 置 `false` 则任何情况下都不递图；否则按目录 `supportsImages` 自动判定 |
@@ -88,7 +88,7 @@ pi  ──streamSimple──▶  包内 CodeBuddy CLI（--print --input-format s
 ```
 
 - pi 的活动工具通过一个无依赖的 MCP stdio shim 暴露给 cbc（`mcp__pi__*`），必须 `alwaysLoad: true` 才会进模型可见的工具面
-- 记账按官方 `turnUsage` 协议：stage 事件按 `(requestId, stage.id)` 覆盖归集，snapshot 与 result 同事实，`creditStatus:"unknown"` 不当 0
+：stage 事件按 `(requestId, stage.id)` 覆盖归集，snapshot 与 result 同事实，`creditStatus:"unknown"` 不当 0
 - cbc 报的 `input_tokens` 包含已命中缓存的部分，本包会减掉 `cache_read_input_tokens` 再交给 pi（否则 pi 的命中率面板与上下文估计都翻倍）
 - 常驻会话没有 reset 接口，所以 pi 侧任何上下文变化都靠"关掉重建"
 

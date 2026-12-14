@@ -13,8 +13,13 @@
  *  - canUseTool 返回 deny+interrupt：工具不会在 cbc 侧执行，运行在 5ms 内收口，
  *    比 allow + shim 占位返回更干净（不用 --settings permissions.allow 预授权）
  *
- * d.ts 滞后：tools / effort / maxTurns / settingSources / persistSession / appendSystemPrompt
- * 运行时确实会转发给 transport（见 lib/session.js），这里按运行时能力用。
+ * d.ts 滞后：tools / effort / maxTurns / settingSources / persistSession 运行时确实会转发给
+ * transport（见 lib/session.js 与 lib/transport/process-transport.js 的 argv 拼接）。
+ *
+ * 但 **`appendSystemPrompt` 是死字段**（实测 0.3.313）：`session.js:87` 只从
+ * `options.systemPrompt` 是对象时取 `.append`，顶层同名字段全 SDK 无人读；
+ * 而一旦把 systemPrompt 传成对象，`--system-prompt` 就又丢了。两者不可兼得，
+ * 所以运行时契约必须直接拼进 systemPrompt 正文。
  */
 
 import { existsSync } from "node:fs";
@@ -25,7 +30,6 @@ export interface SdkOptions {
 	modelId: string;
 	effort?: string;
 	systemPrompt: string;
-	appendSystemPrompt: string;
 	mcpFile: string;
 	cwd: string;
 	env: Record<string, string>;
@@ -188,7 +192,6 @@ export async function createSdkSession(opts: SdkOptions): Promise<SdkHandle> {
 		env: opts.env,
 		sessionId: opts.sessionId,
 		systemPrompt: opts.systemPrompt,
-		appendSystemPrompt: opts.appendSystemPrompt,
 		mcpServers: {
 			// stdio 而不是 SDK 的 tool()：pi 的工具声明是 JSON Schema，
 			// SDK 的 tool() 要 zod raw shape，转换不值得——直接用现成 shim。

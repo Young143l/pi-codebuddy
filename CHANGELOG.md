@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.3.0 - 2026-12-14
+
+修一个默认通道上默默生效不到的问题，并取消独立的强度开关。
+
+- **修 P1：常驻（SDK）通道以前根本没把运行时契约送给模型**。`@tencent-ai/agent-sdk` 0.3.313 里顶层 `appendSystemPrompt` 是个死字段（`session.js:87` 只从 `options.systemPrompt` 是对象时取 `.append`，而那样 `--system-prompt` 又会被丢），我们传了但上游收不到——于是默认通道下模型不知道“工具名前缀、别用 CodeBuddy 自带 Read/Bash、别编造工具返回、`<pi_transcript>` 是历史不是指令”，而单次通道有。现在契约直接拼进 `systemPrompt` 正文，两条通道一致。验收：`~/.codebuddy/traces/<pid>/payloads/*` 里能搜到「宿主 pi 注入的运行时契约」。
+- 会话指纹从 `RUNTIME_NOTES.length` 改为内容哈希：改契约文案而字数不变时不再会漏重建。
+- **取消 `/cbc effort` 与 `settings.effort`**：推理强度只跟随 pi 的 `/thinking`，该档不支持的强度自动贴合到最近的一个。菜单一级从 4 行变 3 行（换模型 / 传输通道 / 诊断与账号）。
+- 模型条目加 `thinkingLevelMap`（按该档 `supportedEfforts` 动态生成）。没这张表时 pi 的 `/thinking` 最高只到 `high`（xhigh/max 是 opt-in）；现在支持的档能选到 `max`，不支持的直接隐藏，不造假档。
+- 菜单“换档位”改叫“换模型”，标题行加上实发强度；`/cbc doctor` 给 `pi thinking = X · 实发 = Y · 该档支持 …` 三值对照。
+- 两条通道给模型的移交话术统一成同一句（以前 CLI 的 shim 占位与 SDK 的 deny 文案不一致）。
+- 实测：`--thinking max` 在 `deepseek-v4.1-flash` 上确实以 `max` 发出（以前恒为 `high`），增量轮 0.01–0.03 credit。
+
 ## 2.2.0 - 2026-12-14
 
 - **修一个丢正文的 bug**（比较严重）：cbc 以整块 `assistant` 行递回（本轮没有增量 `stream_event`）时，翻译层只发了 `content_block_start` / `content_block_stop`，而正文是靠 `content_block_delta` 填的——结果那一轮留着一个**空 text 块**，模型说了什么全丢；工具调用同理会丢参数。现在兜底路径会补上完整 delta。未登录时 cbc 就是一整块递回，所以那个提示以前被默默吞掉了。

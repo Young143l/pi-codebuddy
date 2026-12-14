@@ -113,7 +113,6 @@ const EFFORT_BY_LEVEL: Record<string, string> = {
 
 interface CbcSettings {
 	model?: string;
-	effort?: string;
 	timeoutSec?: number;
 	window?: Record<string, number>;
 	maxOutput?: Record<string, number>;
@@ -364,6 +363,8 @@ function buildModels(): unknown[] {
 			api: API,
 			provider: PROVIDER,
 			reasoning: true,
+			// 没有这张表，pi 的 /thinking 最高只到 high（xhigh/max 是 opt-in）
+			thinkingLevelMap: thinkingMapFor(m?.efforts),
 			input: canImage ? (["text", "image"] as const) : (["text"] as const),
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 			contextWindow: window,
@@ -855,10 +856,10 @@ function hashStr(s: string): string {
 	return (h >>> 0).toString(36);
 }
 
-/** 指纹变了就必须重建：换档、换强度、pi 提示词变了、工具面变了、lean 开关变了、cwd 变了 */
+/** 指纹变了就必须重建：换模型、换强度、pi 提示词变了、工具面变了、lean 开关变了、cwd 变了 */
 function fingerprintOf(modelId: string, effort: string | undefined, systemPrompt: string, tools: Array<{ name: string; description: string; inputSchema: unknown }>): string {
 	const t = tools.map(x => `${x.name}:${hashStr(JSON.stringify(x.inputSchema))}:${x.description.length}`).join(",");
-	return hashStr(`${modelId}|${effort ?? "-"}|${settings.lean !== false}|${process.cwd()}|${systemPrompt.length}:${hashStr(systemPrompt)}|${RUNTIME_NOTES.length}|${t}`);
+	return hashStr(`${modelId}|${effort ?? "-"}|${settings.lean !== false}|${process.cwd()}|${systemPrompt.length}:${hashStr(systemPrompt)}|${hashStr(RUNTIME_NOTES)}|${t}`);
 }
 
 /** 非重建轮只递增量：pi 新增的消息（工具结果 / 新的用户消息） */
@@ -894,7 +895,7 @@ let lastNote = "";
 
 let catalogViaSdk = false;
 
-/** 菜单里的“刷新档位目录”：有活会话就真去调 SDK 官方接口，没会话只能重读 --help + local_storage */
+/** 菜单里的“刷新模型目录”：有活会话就真去调 SDK 官方接口，没会话只能重读 --help + local_storage */
 async function refreshCatalogNow(): Promise<string> {
 	const sess = held?.handle?.session;
 	if (sess) {
@@ -1100,8 +1101,8 @@ function streamCodebuddy(
 							handle: await createSdkSession({
 								modelId: physical,
 								effort,
-								systemPrompt,
-								appendSystemPrompt: RUNTIME_NOTES,
+								// 运行时契约必须拼进正文：SDK 顶层的 appendSystemPrompt 是死字段（0.3.313 实测）
+								systemPrompt: `${systemPrompt}\n\n${RUNTIME_NOTES}`,
 								mcpFile,
 								cwd: process.cwd(),
 								env: minimalEnv() as Record<string, string>,
@@ -1271,7 +1272,7 @@ function streamCodebuddy(
 			if (!aborted && /context|too long|maximum context|超出/i.test(output.errorMessage ?? "")) {
 				// 不能读 try 里的局部变量：错如果在它们声明前就抛了，这里会撞 TDZ，连 error 事件都推不出去
 				const cur = selectedModel();
-				output.errorMessage = `上下文超限（当前档 ${cur} 窗口 ${model.contextWindow}；要改去 ${SETTINGS_FILE} 写 "window": {"${cur}": <token 数>}）：${output.errorMessage}`;
+				output.errorMessage = `上下文超限（当前模型 ${cur} 窗口 ${model.contextWindow}；要改去 ${SETTINGS_FILE} 写 "window": {"${cur}": <token 数>}）：${output.errorMessage}`;
 			}
 			stream.push({ type: "error", reason: output.stopReason as "aborted" | "error", error: output });
 			stream.end();
@@ -1281,14 +1282,9 @@ function streamCodebuddy(
 	return stream;
 }
 
-function pickEffort(meta: CbcModelMeta | undefined, options?: SimpleStreamOptions): string | undefined {
-	const allowed = meta?.efforts?.length ? meta.efforts : null;
-	const level = options?.reasoning ? EFFORT_BY_LEVEL[options.reasoning] : undefined;
-	let want = (settings.effort && settings.effort !== "auto" ? settings.effort : undefined) ?? level ?? meta?.defaultEffort ?? "medium";
-	if (settings.effort === "auto" && level) want = level;
-	if (!allowed) return want; // 目录没说可用档，就不替它做主
+/** 按 EFFORT_ORDER 贴合到该档真支持的强度（同距偏保守） */
+function fitEffort(allowed: string[], want: string): string {
 	if (allowed.includes(want)) return want;
-	// 该档不支持这个强度：按 EFFORT_ORDER 取最近的（同距偏保守）
 	const target = EFFORT_ORDER.indexOf(want);
 	let best = allowed[0]!;
 	let bestD = Number.POSITIVE_INFINITY;
@@ -1300,6 +1296,34 @@ function pickEffort(meta: CbcModelMeta | undefined, options?: SimpleStreamOption
 		}
 	}
 	return best;
+}
+
+/**
+ * 强度只有一个来源：pi 的 thinking level（/thinking）。
+ * 本包不再有 effort 设置项；该档不支持这个强度时贴合到最近的一个。
+ */
+function pickEffort(meta: CbcModelMeta | undefined, options?: SimpleStreamOptions): string | undefined {
+	const level = options?.reasoning ? EFFORT_BY_LEVEL[options.reasoning] : undefined;
+	const want = level ?? meta?.defaultEffort ?? "medium";
+	const allowed = meta?.efforts?.length ? meta.efforts : null;
+	return allowed ? fitEffort(allowed, want) : want; // 目录没说可用档，就不替它做主
+}
+
+/**
+ * pi 的 xhigh / max 是 opt-in：模型条目不在 thinkingLevelMap 里给字符串就不提供（docs/models.md）。
+ * 该档真支持才开，不支持的给 null 隐藏，不造「选了也白选」的假档。
+ */
+function thinkingMapFor(efforts?: string[]): Record<string, string | null> {
+	if (!efforts?.length) return { minimal: null, low: null, medium: null, high: null, xhigh: null, max: null };
+	const on = (lvl: string) => (efforts.includes(lvl) ? lvl : null);
+	return {
+		minimal: on("minimal"),
+		low: on("low"),
+		medium: on("medium"),
+		high: on("high") ?? fitEffort(efforts, "high"),
+		xhigh: on("xhigh"),
+		max: on("max"),
+	};
 }
 
 /** pi 的 schema 是 TypeBox 对象，去掉 MCP 不认的键，保证是 object 形 */
@@ -1383,7 +1407,7 @@ export default async function (pi: ExtensionAPI) {
 
 	pi.registerCommand("cbc", {
 		description: "CodeBuddy CLI 模型：额度账本与设置（模型选择在 /model）",
-		args: "[model|effort|credit|transport|session|account|login|logout|doctor]",
+		args: "[model|credit|transport|session|account|login|logout|doctor]",
 		handler: async (args, ctx) => {
 			const parts = String(args ?? "").trim().split(/\s+/).filter(Boolean);
 			if (parts.length === 0) {
@@ -1457,7 +1481,7 @@ function reportCredit(refresh = false): string {
 		`本会话：${round2(sessionCredit)} credit / ${sessionCalls} 轮`,
 		`pi 账本（只算本扩展跑的）：累计 ${sum.total} credit · ${sum.calls} 轮 · 今日 ${sum.today}`,
 		`本机 cbc 全部会话：${local.total} credit（${local.sessions} 个会话档；别的机器或入口花的算不到）`,
-		`当前档 ${id}${m?.credit != null ? ` 倍率 x${m.credit}` : ""}${rate.perTurn != null ? ` · 实测 ${rate.perTurn} credit/轮${rate.per1k != null ? `、${rate.per1k} credit/1K 未命中 input` : ""}（近 ${rate.rows} 轮）` : ""}`,
+		`当前模型 ${id}${m?.credit != null ? ` 倍率 x${m.credit}` : ""}${rate.perTurn != null ? ` · 实测 ${rate.perTurn} credit/轮${rate.per1k != null ? `、${rate.per1k} credit/1K 未命中 input` : ""}（近 ${rate.rows} 轮）` : ""}`,
 		"cbc 不开放账户级额度与上限，所以只统计已用、不做拦截；额度耗尽时报错里的 used X/Y credits 会原样透传",
 	].join("\n");
 }
@@ -1471,23 +1495,19 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 	if (sub === "model" || sub === "models") {
 		if (!arg) {
 			if (!discovered.ids.length) return discovered.error ?? "模型清单为空";
-			return [`当前档：${selectedModel()}（倍率 ${metaOf(selectedModel())?.credit ?? "?"}）`, ...sortedModelIds().map(modelLine)].join("\n");
+			return [`当前模型：${selectedModel()}（倍率 ${metaOf(selectedModel())?.credit ?? "?"}）`, ...sortedModelIds().map(modelLine)].join("\n");
 		}
-		if (!discovered.ids.includes(arg)) return `没改：cbc 当前没有 ${arg} 这档。可用：${discovered.ids.join(", ")}`;
+		if (!discovered.ids.includes(arg)) return `没改：cbc 当前没有 ${arg} 这个模型。可用：${discovered.ids.join(", ")}`;
 		settings.model = arg;
 		saveSettings(settings);
 		register();
-		return `已切到 ${modelLine(arg)}\n档位名不写进会话，换模型仍走 /model 的 codebuddy/cbc`;
+		return `已切到 ${modelLine(arg)}\n模型名不写进会话，换模型仍走 /model 的 codebuddy/cbc`;
 	}
 
 	if (sub === "effort") {
-		const allowed = metaOf(selectedModel())?.efforts ?? [];
-		if (!arg) return `effort = ${settings.effort ?? "auto（跟随 pi thinking）"}；当前档 ${selectedModel()} 支持 ${allowed.length ? allowed.join(" | ") : "（目录未说明）"} | auto`;
-		if (arg !== "auto" && !EFFORT_ORDER.includes(arg)) return `没改：${arg} 不是合法强度`;
-		if (arg !== "auto" && allowed.length && !allowed.includes(arg)) return `没改：${selectedModel()} 不支持 ${arg}，只支持 ${allowed.join(" / ")}`;
-		settings.effort = arg;
-		saveSettings(settings);
-		return `effort = ${arg}`;
+		const cur = selectedModel();
+		const allowed = metaOf(cur)?.efforts ?? [];
+		return `强度已从设置面去掉，只跟随 pi 的 /thinking（本包不再单独定）。当前模型 ${cur} ${allowed.length ? `支持 ${allowed.join(" / ")}` : "目录未标注可用值"}；该档不支持的强度会自动贴合到最近的一个。`;
 	}
 
 	if (sub === "budget") {
@@ -1606,8 +1626,8 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 		return [
 			`CLI: ${discovered.bin ? "包内入口" : "（包内 CLI 未找到）"} ${discovered.bin ?? ""} · 外部装的 cbc 不参与`,
 			`version: ${discovered.version ?? "?"}`,
-			`可选档: ${discovered.ids.length}（--help）· 目录条目 ${Object.keys(discovered.meta).length}${age != null ? ` · 缓存 ${age} 天前` : ""}`,
-			`当前档: ${modelLine(selectedModel())}`,
+			`可选模型: ${discovered.ids.length}（--help）· 目录条目 ${Object.keys(discovered.meta).length}${age != null ? ` · 缓存 ${age} 天前` : ""}`,
+			`当前模型: ${modelLine(selectedModel())}`,
 			`模型目录: ${CATALOG_GLOB_DIR}${discovered.catalogError ? ` · ${discovered.catalogError}` : ""}（来源：${discovered.catalogSource ?? "local_storage"}）`,
 			`登录态: ${({ logged: "本地有会话档（未确证，真要确证走 /cbc account）", unknown: "有 ~/.codebuddy 但没会话档，按已登录放行", missing: "未见任何登录痕迹，/cbc 会先要求登录" })[authState()]}`,
 			authBroken ? `上次认证错误: ${authBroken.slice(0, 120)}` : "",
@@ -1617,7 +1637,8 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 			`node: ${process.execPath}`,
 			`settings: ${SETTINGS_FILE}`,
 			`账本: ${LEDGER}`,
-			`effort: ${settings.effort ?? "auto"} · 超时: ${settings.timeoutSec ?? 180}s · 图片: ${settings.images === false ? "off" : "on"} · 剥离: ${settings.lean === false ? "off" : "on"}`,
+			`强度: pi thinking = ${ctx.thinkingLevel ?? "未提供"} · 实发 = ${pickEffort(metaOf(selectedModel()), { reasoning: ctx.thinkingLevel ?? "medium" } as never)} · 该档支持 ${(metaOf(selectedModel())?.efforts ?? []).join("/") || "未标注"}`,
+			`超时: ${settings.timeoutSec ?? 180}s · 图片: ${settings.images === false ? "off" : "on"} · 剥离: ${settings.lean === false ? "off" : "on"}`,
 			`窗口: ${selectedModel()} 生效 ${effectiveBudget(selectedModel()).window}（来源 ${effectiveBudget(selectedModel()).src}）· 手工覆盖 ${Object.keys(settings.window ?? {}).length} 条`,
 			!Object.keys(discovered.meta).length ? "本机还没有模型目录（未登录过 cbc）：现在窗口一律取保守值 200K，登录并跑一轮后会自动刷成官方目录值（需要时手动 /cbc doctor 重看）" : "",
 			lastNote ? `最近动作: ${lastNote}` : "",
@@ -1628,7 +1649,7 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 			.join("\n");
 	}
 
-	return `不认识 /cbc ${sub}（可用：model / effort / credit / transport / session / account / login / logout / doctor，不带参数开菜单）`;
+	return `不认识 /cbc ${sub}（可用：model / credit / transport / session / account / login / logout / doctor，不带参数开菜单；强度跟随 pi 的 /thinking）`;
 }
 
 function updateStatus(ctx: { ui: { setStatus(key: string, text?: string): void } }): void {
@@ -1702,19 +1723,20 @@ async function cbcMenu(ctx: ExtensionCommandContext): Promise<void> {
 		const cur = selectedModel();
 		const m = metaOf(cur);
 		const sum = ledgerSum();
+		const eff = pickEffort(m, { reasoning: ctx.thinkingLevel ?? "medium" } as never);
 		const title =
-			`cbc · ${cur}${m?.credit != null ? ` x${m.credit}` : ""} · ${settings.transport === "cli" ? "cli" : "sdk"} · ` +
+			`cbc · ${cur}${m?.credit != null ? ` x${m.credit}` : ""} · ${settings.transport === "cli" ? "cli" : "sdk"} · effort ${eff ?? "-"} · ` +
 			`本会话 ${round2(sessionCredit)}cr/${sessionCalls}轮 · 累计 ${sum.total}cr`;
-		const choice = await ctx.ui.select(title, ["换档位", "推理强度", "传输通道", "诊断与账号"]);
+		const choice = await ctx.ui.select(title, ["换模型", "传输通道", "诊断与账号"]);
 		if (choice == null) return;
 
-		if (choice === "换档位") {
+		if (choice === "换模型") {
 			if (!discovered.ids.length) {
-				ctx.ui.notify(discovered.error ?? "没有可选档位", "warning");
+				ctx.ui.notify(discovered.error ?? "没有可选模型", "warning");
 				continue;
 			}
 			const pick = await ctx.ui.select(
-				`档位（按倍率升序 · 目录来源 ${discovered.catalogSource ?? "local_storage"}）`,
+				`选 CodeBuddy 模型（按倍率升序 · 目录来源 ${discovered.catalogSource ?? "local_storage"}）`,
 				sortedModelIds().map(id => (id === cur ? "▶ " : "  ") + modelLine(id) + rateTag(id)),
 			);
 			if (!pick || pick === "↩ 返回") continue;
@@ -1731,28 +1753,12 @@ async function cbcMenu(ctx: ExtensionCommandContext): Promise<void> {
 			continue;
 		}
 
-		if (choice === "推理强度") {
-			const allowed = metaOf(cur)?.efforts ?? [];
-			const auto = pickEffort(metaOf(cur), { reasoning: ctx.thinkingLevel ?? "medium" } as never);
-			const opts = ["auto", ...(allowed.length ? EFFORT_ORDER.filter(e => allowed.includes(e)) : EFFORT_ORDER)];
-			const pick = await ctx.ui.select(
-				`推理强度 · ${cur} ${allowed.length ? `支持 ${allowed.join(" / ")}` : "目录未标注可用值"} · 选不支持的值会被贴合到最近的一个` + (settings.effort == null || settings.effort === "auto" ? ` · 现在 auto = ${auto}` : ""),
-				opts.map(o => (o === (settings.effort ?? "auto") ? `▶ ${o}` : `  ${o}`)).map(s => s.replace("auto", `auto（跟随 pi thinking${settings.effort == null || settings.effort === "auto" ? `，当前 = ${auto}` : ""}）`)),
-			);
-			if (!pick || pick === "↩ 返回") continue;
-			const v = pick.replace(/[▶\s]/g, "").replace(/（.*/, "");
-			settings.effort = v;
-			saveSettings(settings);
-			ctx.ui.notify(`effort = ${v}`, "info");
-			continue;
-		}
-
 		if (choice === "传输通道") {
 			const now = settings.transport === "cli" ? "cli" : "sdk";
 			const pick = await ctx.ui.select(
 				"传输通道 · 切换会立即关掉当前常驻会话",
 				[
-					(now === "sdk" ? "▶ " : "  ") + "sdk：agent-sdk 常驻会话（默认，增量递送，压缩/换档自动重建）",
+					(now === "sdk" ? "▶ " : "  ") + "sdk：agent-sdk 常驻会话（默认，增量递送，压缩/换模型自动重建）",
 					(now === "cli" ? "▶ " : "  ") + "cli：每轮一个 cbc --print 子进程（慢，但完全不累积状态）",
 				],
 			);
@@ -1772,7 +1778,7 @@ async function cbcMenu(ctx: ExtensionCommandContext): Promise<void> {
 				"最近 8 轮",
 				`常驻会话状态：${held ? `已建，递送 ${held.delivered} 条${heldDirty ? " · 待重建" : ""}` : "未建"}`,
 				"环境与自检（doctor）",
-				"刷新档位目录",
+				"刷新模型目录",
 				"账号信息（约 10s）",
 				"────────",
 				...(logged ? [] : ["登录 cbc"]),
@@ -1804,7 +1810,7 @@ async function cbcMenu(ctx: ExtensionCommandContext): Promise<void> {
 				await showPage(ctx, "环境与自检", (out ?? "(无)").split("\n"));
 				continue;
 			}
-			if (pick === "刷新档位目录") {
+			if (pick === "刷新模型目录") {
 				const msg = await refreshCatalogNow();
 				updateStatus(ctx);
 				ctx.ui.notify(msg, "info");

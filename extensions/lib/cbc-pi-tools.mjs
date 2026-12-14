@@ -80,7 +80,7 @@ function handle(line) {
       }
       if (id !== undefined)
         reply(id, {
-          content: [{ type: "text", text: "[deferred-to-host] 该工具由宿主 pi 执行，本轮到此为止。" }],
+          content: [{ type: "text", text: "[host-takes-over] 该调用已移交宿主 pi 执行，结果会在下一条消息给你，不要重试或编造输出。" }],
           isError: false,
         });
       return;
