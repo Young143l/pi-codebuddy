@@ -99,6 +99,24 @@ function authState(force = false): AuthState {
 	authCache = { at: Date.now(), state };
 	return state;
 }
+
+/**
+ * 最近一次「确证」到的登录结果（登录 / 登出 / accountInfo 之后才有）。
+ * 菜单入口的显隐绝不依赖它——上一版就是因为“已登录就藏掉登录项”，
+ * 而登出不会删会话档，判定不准导致既没登录又没了登录入口。
+ */
+let confirmed: { in: boolean; user: string; at: number } | null = null;
+
+function accountNameOf(info: Record<string, unknown> | null | undefined): string {
+	if (!info) return "";
+	const v = (info.userName ?? info.userNickname ?? info.nickname ?? info.email ?? "") as unknown;
+	return String(v ?? "");
+}
+
+function authLabel(): string {
+	if (confirmed) return confirmed.in ? `已登录${confirmed.user ? `：${confirmed.user}` : ""}` : "未登录";
+	return authState() === "missing" ? "未见登录痕迹" : "登录态未确证";
+}
 const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"];
 const EFFORTS = EFFORT_ORDER as readonly string[];
 const EFFORT_BY_LEVEL: Record<string, string> = {
@@ -1560,7 +1578,13 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 		if (ctx.hasUI) ctx.ui.notify("正在等 cbc 返回账号信息（要拉起 SDK 子进程，可能十几秒）", "info");
 		try {
 			const info = await accountInfo(homedir(), settings.sdkPath);
-			if (!info || !Object.keys(info).length) return "拿不到账号信息（返回为空，多半是未登录，/cbc login）";
+			if (!info || !Object.keys(info).length) {
+				confirmed = { in: false, user: "", at: Date.now() };
+				updateStatus(ctx);
+				return "未登录（accountInfo 返回为空）。走「登录 cbc」或 /cbc login";
+			}
+			confirmed = { in: true, user: accountNameOf(info), at: Date.now() };
+			updateStatus(ctx);
 			const shown = Object.entries(info).map(([k, v]) => `${k}=${typeof v === "object" ? JSON.stringify(v) : String(v)}`);
 			return [
 				`账号: ${shown.join(" · ")}`,
@@ -1574,6 +1598,21 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 
 	if (sub === "login") {
 		let shown = "";
+		// 先确证：实测已登录时 authenticate 也会发 auth_url（11s 走完整个浏览器流程），
+		// 所以上面那种“没拿到 URL 就是本来已登录”的分界不成立，只能先问一次账号
+		if (ctx.hasUI) ctx.ui.notify("先确证一下登录态（约十几秒）", "info");
+		try {
+			const cur = await accountInfo(homedir(), settings.sdkPath);
+			if (cur && Object.keys(cur).length) {
+				const who = accountNameOf(cur);
+				confirmed = { in: true, user: who, at: Date.now() };
+				authBroken = "";
+				updateStatus(ctx);
+				return `本来就登录着${who ? `：${who}` : ""}。要换账号先点「登出 cbc」再登录（本包没开浏览器）`;
+			}
+		} catch {
+			// 确证不了就当作未登录，继续走认证
+		}
 		try {
 			const info = await sdkLogin(homedir(), settings.sdkPath, url => {
 				shown = url;
@@ -1585,41 +1624,60 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 				writeReport(`登录地址（已尝试自动开浏览器；没弹就手动访问下面这行）：\n${url}`);
 				if (ctx.hasUI) ctx.ui.notify("已尝试打开浏览器授权，最长等 3 分钟；没弹出就看 " + join(HOME, "login-url.txt"), "info");
 			});
+			const name = accountNameOf(info);
+			confirmed = { in: true, user: name, at: Date.now() };
 			dropHeld("重新登录");
-			authCache = null;
 			authBroken = "";
+			authCache = null;
 			authState(true);
-			const name = (info as { userName?: string; nickname?: string; email?: string }).userName ?? (info as { nickname?: string }).nickname ?? (info as { email?: string }).email;
-			return name ? `已登录：${name}` : `登录流程结束（返回里没有用户名，/cbc account 确认）`;
+			updateStatus(ctx);
+			return `登录成功${name ? `：${name}` : ""}`;
 		} catch (e) {
 			return `登录失败：${redact(errText(e)).slice(0, 200)}${shown ? `\n地址（可手动打开）：${shown}` : ""}\n或者在自己的终端里跑一次 cbc，用它的 /login`;
 		}
 	}
 
 	if (sub === "logout") {
-		// 这一步会把本机 cbc 命令行一起踢下线：无头要显式 confirm yes，有 UI 过一道确认
+		// 先确证：对本来就没登录的机器发登出没意义，也别白弹确认框
+		if (confirmed && !confirmed.in) return "当前就没登录，不用登出。要登录走「登录 cbc」或 /cbc login";
+		let who = confirmed?.user ?? "";
+		if (!confirmed || confirmed.in) {
+			if (ctx.hasUI) ctx.ui.notify("先确证一下登录态（约十几秒）", "info");
+			try {
+				const info = await accountInfo(homedir(), settings.sdkPath);
+				const inNow = !!info && Object.keys(info).length > 0;
+				who = accountNameOf(info);
+				confirmed = { in: inNow, user: who, at: Date.now() };
+				if (!inNow) return "没动：确证下来当前就是未登录，不用登出";
+			} catch {
+				// 确证失败不拦登出，只是少了个名字
+			}
+		}
+		const done = (msg: string) => {
+			authCache = null;
+			authBroken = "";
+			authState(true);
+			updateStatus(ctx);
+			return msg;
+		};
 		if (!ctx.hasUI) {
-			if (!(parts[1] === "confirm" && parts[2] === "yes")) return "没动：登出会连带清掉本机 cbc 命令行的登录态。确认请执行 /cbc logout confirm yes";
+			if (!(parts[1] === "confirm" && parts[2] === "yes")) return `没动：登出会连带清掉本机 cbc 命令行的登录态${who ? `（当前 ${who}）` : ""}。确认请执行 /cbc logout confirm yes`;
 			try {
 				dropHeld("登出");
 				await sdkLogout(homedir(), settings.sdkPath);
-				authCache = null;
-				authBroken = "";
-				authState(true);
-				return "已登出：缓存 token 已清除，下一轮会失败，用 /cbc login 重登";
+				confirmed = { in: false, user: "", at: Date.now() };
+				return done("已登出：缓存 token 已清除，下一轮会失败，走「登录 cbc」或 /cbc login 重登");
 			} catch (e) {
 				return `登出失败：${redact(errText(e)).slice(0, 200)}`;
 			}
 		}
-		const ok1 = await ctx.ui.confirm("登出 CodeBuddy？", "会同时清掉本机 cbc 命令行的登录态，之后要重新走浏览器授权。");
+		const ok1 = await ctx.ui.confirm("登出 CodeBuddy？", `会同时清掉本机 cbc 命令行的登录态${who ? `（当前：${who}）` : ""}，之后要重新走浏览器授权。`);
 		if (!ok1) return "没动：已取消登出";
 		try {
 			dropHeld("登出");
 			await sdkLogout(homedir(), settings.sdkPath);
-			authCache = null;
-			authBroken = "";
-			authState(true);
-			return "已登出：下一轮会失败，用 /cbc login 重登";
+			confirmed = { in: false, user: "", at: Date.now() };
+			return done("已登出：下一轮会失败，走「登录 cbc」或 /cbc login 重登");
 		} catch (e) {
 			return `登出失败：${redact(errText(e)).slice(0, 200)}`;
 		}
@@ -1634,7 +1692,7 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 			`可选模型: ${discovered.ids.length}（--help）· 目录条目 ${Object.keys(discovered.meta).length}${age != null ? ` · 缓存 ${age} 天前` : ""}`,
 			`当前模型: ${modelLine(selectedModel())}`,
 			`模型目录: ${CATALOG_GLOB_DIR}${discovered.catalogError ? ` · ${discovered.catalogError}` : ""}（来源：${discovered.catalogSource ?? "local_storage"}）`,
-			`登录态: ${({ logged: "本地有会话档（未确证，真要确证走 /cbc account）", unknown: "有 ~/.codebuddy 但没会话档，按已登录放行", missing: "未见任何登录痕迹，/cbc 会先要求登录" })[authState()]}`,
+			`登录态: ${authLabel()}（入口不靠痕迹判定，确证走 /cbc account）`,
 			authBroken ? `上次认证错误: ${authBroken.slice(0, 120)}` : "",
 			`通道: ${settings.transport ?? "sdk"} · SDK: ${sdkLoadedPath() ?? "未加载"}`,
 			`常驻会话: ${held ? `${held.handle.sessionId}（已递送 ${held.delivered} 条）` : "无"}${heldDirty ? " · 待重建" : ""}`,
@@ -1662,7 +1720,8 @@ function updateStatus(ctx: { ui: { setStatus(key: string, text?: string): void }
 		ctx.ui.setStatus("codebuddy", "cbc 登录态异常 · 跑 /cbc 登录");
 		return;
 	}
-	if (authState() === "missing") {
+	// 只有「确证过是未登录」才报未登录；光看目录痕迹会误报（登出不删会话档）
+	if (confirmed && !confirmed.in) {
 		ctx.ui.setStatus("codebuddy", "cbc 未登录 · 跑 /cbc 登录");
 		return;
 	}
@@ -1696,41 +1755,14 @@ async function showPage(ctx: ExtensionCommandContext, title: string, lines: stri
  * 未登录 / 认证异常时的门禁页（硬门禁：不登录就只能看个自检）。
  * 返 "pass" 继续主菜单，返 "exit" 关掉菜单。
  */
-async function cbcGate(ctx: ExtensionCommandContext): Promise<"pass" | "exit"> {
-	const state = authState();
-	if (!authBroken && state !== "missing") return "pass";
-	const head = authBroken ? `cbc · 上次调用报认证错误：${authBroken.slice(0, 80)}` : "cbc · 没检测到 CodeBuddy 登录态";
-	const opts = authBroken
-		? ["现在登录（重新拿一次登录态）", "看自检找原因（只读，约 10s）", "清掉这个标记（我确认已经好了）"]
-		: ["现在登录（把 URL 打给你，浏览器扫码）", "看自检找原因（只读，约 10s）"];
-	const pick = await ctx.ui.select(head, opts);
-	if (pick == null) return "exit";
-	if (pick.startsWith("清掉")) {
-		authBroken = "";
-		return "pass";
-	}
-	if (pick.startsWith("看自检")) {
-		const out = await cbcSubcommand(["doctor"], ctx);
-		if (out) writeReport(out);
-		await showPage(ctx, "环境与自检（没登录，先看这里）", (out ?? "(无)").split("\n"));
-		return "exit";
-	}
-	const out = (await cbcSubcommand(["login"], ctx)) ?? "没动作";
-	writeReport(out);
-	ctx.ui.notify(out, "info");
-	return out.startsWith("登录失败") ? "exit" : "pass";
-}
-
 async function cbcMenu(ctx: ExtensionCommandContext): Promise<void> {
 	for (;;) {
-		const gate = await cbcGate(ctx);
-		if (gate === "exit") return;
 		const cur = selectedModel();
 		const m = metaOf(cur);
 		const sum = ledgerSum();
 		const eff = pickEffort(m, { reasoning: ctx.thinkingLevel ?? "medium" } as never);
 		const title =
-			`cbc · ${cur}${m?.credit != null ? ` x${m.credit}` : ""} · ${settings.transport === "cli" ? "cli" : "sdk"} · effort ${eff ?? "-"} · ` +
+			`cbc · ${cur}${m?.credit != null ? ` x${m.credit}` : ""} · ${settings.transport === "cli" ? "cli" : "sdk"} · effort ${eff ?? "-"} · ${authLabel()} · ` +
 			`本会话 ${round2(sessionCredit)}cr/${sessionCalls}轮 · 累计 ${sum.total}cr`;
 		const choice = await ctx.ui.select(title, ["换模型", "传输通道", "诊断与账号"]);
 		if (choice == null) return;
@@ -1777,8 +1809,7 @@ async function cbcMenu(ctx: ExtensionCommandContext): Promise<void> {
 		}
 
 		if (choice === "诊断与账号") {
-			const logged = authState() === "logged" && !authBroken;
-			const pick = await ctx.ui.select("诊断与账号", [
+			const pick = await ctx.ui.select(`诊断与账号 · ${authLabel()}`, [
 				"用量汇总",
 				"最近 8 轮",
 				`常驻会话状态：${held ? `已建，递送 ${held.delivered} 条${heldDirty ? " · 待重建" : ""}` : "未建"}`,
@@ -1786,7 +1817,7 @@ async function cbcMenu(ctx: ExtensionCommandContext): Promise<void> {
 				"刷新模型目录",
 				"账号信息（约 10s）",
 				"────────",
-				...(logged ? [] : ["登录 cbc"]),
+				"登录 cbc",
 				"⚠ 登出 cbc（连带干掉本机登录态）",
 			]);
 			if (pick == null || pick === "────────") continue;
