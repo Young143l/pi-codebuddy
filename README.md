@@ -12,7 +12,7 @@
 ## 安装
 
 ```bash
-pi install git:github.com/Young143l/pi-codebuddy@v1.0.0
+pi install git:github.com/Young143l/pi-codebuddy@v1.0.1
 pi --list-models | grep codebuddy   # 应该看到 codebuddy cbc
 ```
 
