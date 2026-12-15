@@ -28,7 +28,7 @@ cd ~/.pi/agent/git/github.com/Young143l/pi-codebuddy && npm run smoke
 /cbc login          不想开菜单就直接这条：把登录 URL 打给你，浏览器扫一下
 ```
 
-登录态靠 SDK 的 `accountInfo()` 确证（约 2s，结果缓存），token 在系统钥匙串里本包不碰；`~/.codebuddy` 的目录痕迹只用来提示有无使用痕迹，**不参与任何入口的显隐**，所以登录 / 登出两项一直在菜单里。真撞上认证失败，cbc 那句 `Authentication required…` 会转成人话报错。
+登录态靠 SDK 的 `accountInfo()` 确证（实测约 2s，结果缓存 60s）：进会话时在后台确证一次，点登录/登出/账号前再刷新一次。token 在系统钥匙串里，本包不读也不导出。登录 / 登出两项一直在菜单里，绝不按状态隐藏。真撞上认证失败，cbc 那句 `Authentication required…` 会转成人话报错。
 
 | 命令 | 作用 |
 |---|---|

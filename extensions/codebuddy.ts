@@ -70,42 +70,19 @@ const DEFAULT_MAX_OUTPUT = 32000;
 const DEFAULT_MODEL = "deepseek-v4.1-flash";
 /** cbc 自己缓存的平台模型目录：带倍率、真实窗口、可用 effort */
 const CATALOG_GLOB_DIR = join(homedir(), ".codebuddy", "local_storage");
-const CODEBUDDY_DIR = join(homedir(), ".codebuddy");
 /** 认认证类失败：既可能出现在错误文本里，也可能当正常 assistant 文本回来（实测未登录时是后者：
  *  "Authentication required. Please use /login command to sign in to your account"） */
 const AUTH_FAIL = /authentication required|please use \/login|not logged in|unauthorized|401|invalid.{0,12}token|token.{0,12}expired|未登录|登录态|鉴权失败|authenticat/i;
 
-type AuthState = "logged" | "unknown" | "missing";
-let authCache: { at: number; state: AuthState } | null = null;
 let authBroken = "";
 
 /**
- * 登录态只能近似判：token 在系统钥匙串里，本包一律不碰。
- * 只看目录里有没有「跑成过会话」的痕迹——纯存在性，不读任何内容。
- */
-function authState(force = false): AuthState {
-	if (!force && authCache && Date.now() - authCache.at < 300000) return authCache.state;
-	let state: AuthState = "missing";
-	try {
-		const sessions = join(CODEBUDDY_DIR, "sessions");
-		const hasSession = existsSync(sessions) && readdirSync(sessions).length > 0;
-		// 不能用 local_storage 当凭据：实测没登录也能拉回目录缓存（假 HOME 里就生成了两个 entry）
-		if (hasSession) state = "logged";
-		// 有 ~/.codebuddy 但没会话档：多半装过没跑成，别误拦，交给报错回推
-		else if (existsSync(CODEBUDDY_DIR)) state = "unknown";
-	} catch {
-		state = "unknown";
-	}
-	authCache = { at: Date.now(), state };
-	return state;
-}
-
-/**
- * 最近一次「确证」到的登录结果（登录 / 登出 / accountInfo 之后才有）。
- * 菜单入口的显隐绝不依赖它——上一版就是因为“已登录就藏掉登录项”，
- * 而登出不会删会话档，判定不准导致既没登录又没了登录入口。
+ * 登录态只靠确证，不靠目录痕迹：实测 `accountInfo()` 只要几秒，而
+ * `~/.codebuddy/sessions/` 在登出后不会清空——拿它判定曾把用户锁死
+ * （登出后仍判“已登录”，登录入口就被藏）。现在只有确证结果会说“未登录”。
  */
 let confirmed: { in: boolean; user: string; at: number } | null = null;
+let confirming: Promise<Record<string, unknown> | null> | null = null;
 
 function accountNameOf(info: Record<string, unknown> | null | undefined): string {
 	if (!info) return "";
@@ -113,9 +90,29 @@ function accountNameOf(info: Record<string, unknown> | null | undefined): string
 	return String(v ?? "");
 }
 
+/**
+ * 确证并缓存登录态。同时只跑一个，60s 内不重复；force 用于登录/登出前刷新。
+ * 返回确证用的原始账号信息（命中缓存或未登录时为 null）。
+ */
+async function confirmAuth(force = false): Promise<Record<string, unknown> | null> {
+	if (!force && confirmed && Date.now() - confirmed.at < 60000) return null;
+	if (confirming) return confirming;
+	confirming = (async () => {
+		try {
+			const info = await accountInfo(homedir(), settings.sdkPath);
+			const inNow = !!info && Object.keys(info).length > 0;
+			confirmed = { in: inNow, user: accountNameOf(info), at: Date.now() };
+			return info ?? null;
+		} finally {
+			confirming = null;
+		}
+	})();
+	return confirming;
+}
+
 function authLabel(): string {
 	if (confirmed) return confirmed.in ? `已登录${confirmed.user ? `：${confirmed.user}` : ""}` : "未登录";
-	return authState() === "missing" ? "未见登录痕迹" : "登录态未确证";
+	return confirming ? "确证中…" : "登录态未知";
 }
 const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"];
 const EFFORTS = EFFORT_ORDER as readonly string[];
@@ -1235,7 +1232,7 @@ function streamCodebuddy(
 			const onlyText = output.content.length === 1 && output.content[0]?.type === "text" ? String((output.content[0] as { text?: string }).text ?? "") : "";
 			if (onlyText && AUTH_FAIL.test(onlyText)) {
 				authBroken = onlyText.slice(0, 160);
-				authCache = null;
+				confirmed = { in: false, user: "", at: Date.now() };
 				dropHeld("认证失败");
 				throw Error(`CodeBuddy 登录态不可用：${authBroken}\n在 pi 里跑 /cbc 走登录（或 /cbc login 直连）`);
 			}
@@ -1388,7 +1385,13 @@ export default async function (pi: ExtensionAPI) {
 		pruneRuns();
 		// 新会话 / 恢复 / fork / reload 都不能接着用上一个会话的 cbc 历史
 		dropHeld("会话切换");
-		if (ctx.model?.provider === PROVIDER) updateStatus(ctx);
+		if (ctx.model?.provider === PROVIDER) {
+			// 后台确证登录态，不等它：拿结果时再刷状态栏
+			void confirmAuth()
+				.then(() => updateStatus(ctx))
+				.catch(() => {});
+			updateStatus(ctx);
+		}
 	});
 
 	// SDK 子进程是会话级资源：退出、重载、换会话都得关掉，不然会漏常驻进程
@@ -1577,13 +1580,11 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 	if (sub === "account") {
 		if (ctx.hasUI) ctx.ui.notify("正在等 cbc 返回账号信息（要拉起 SDK 子进程，可能十几秒）", "info");
 		try {
-			const info = await accountInfo(homedir(), settings.sdkPath);
+			const info = await confirmAuth(true);
 			if (!info || !Object.keys(info).length) {
-				confirmed = { in: false, user: "", at: Date.now() };
 				updateStatus(ctx);
 				return "未登录（accountInfo 返回为空）。走「登录 cbc」或 /cbc login";
 			}
-			confirmed = { in: true, user: accountNameOf(info), at: Date.now() };
 			updateStatus(ctx);
 			const shown = Object.entries(info).map(([k, v]) => `${k}=${typeof v === "object" ? JSON.stringify(v) : String(v)}`);
 			return [
@@ -1600,15 +1601,18 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 		let shown = "";
 		// 先确证：实测已登录时 authenticate 也会发 auth_url（11s 走完整个浏览器流程），
 		// 所以上面那种“没拿到 URL 就是本来已登录”的分界不成立，只能先问一次账号
-		if (ctx.hasUI) ctx.ui.notify("先确证一下登录态（约十几秒）", "info");
+		if (ctx.hasUI) ctx.ui.notify("先确证一下登录态（约几秒）", "info");
 		try {
-			const cur = await accountInfo(homedir(), settings.sdkPath);
+			const cur = await confirmAuth(true);
 			if (cur && Object.keys(cur).length) {
 				const who = accountNameOf(cur);
-				confirmed = { in: true, user: who, at: Date.now() };
 				authBroken = "";
 				updateStatus(ctx);
 				return `本来就登录着${who ? `：${who}` : ""}。要换账号先点「登出 cbc」再登录（本包没开浏览器）`;
+			}
+			if (!cur) {
+				// 确证接口本身报错：别断言未登录，直接走认证（已登录时走一遍也只是重拿 token）
+				if (ctx.hasUI) ctx.ui.notify("确证没拿到结果，直接走登录流程", "info");
 			}
 		} catch {
 			// 确证不了就当作未登录，继续走认证
@@ -1628,8 +1632,6 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 			confirmed = { in: true, user: name, at: Date.now() };
 			dropHeld("重新登录");
 			authBroken = "";
-			authCache = null;
-			authState(true);
 			updateStatus(ctx);
 			return `登录成功${name ? `：${name}` : ""}`;
 		} catch (e) {
@@ -1642,21 +1644,19 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 		if (confirmed && !confirmed.in) return "当前就没登录，不用登出。要登录走「登录 cbc」或 /cbc login";
 		let who = confirmed?.user ?? "";
 		if (!confirmed || confirmed.in) {
-			if (ctx.hasUI) ctx.ui.notify("先确证一下登录态（约十几秒）", "info");
+			if (ctx.hasUI) ctx.ui.notify("先确证一下登录态（约几秒）", "info");
 			try {
-				const info = await accountInfo(homedir(), settings.sdkPath);
-				const inNow = !!info && Object.keys(info).length > 0;
-				who = accountNameOf(info);
-				confirmed = { in: inNow, user: who, at: Date.now() };
-				if (!inNow) return "没动：确证下来当前就是未登录，不用登出";
+				const info = await confirmAuth(true);
+				if (info) {
+					who = accountNameOf(info);
+					if (!confirmed?.in) return "没动：确证下来当前就是未登录，不用登出";
+				}
 			} catch {
 				// 确证失败不拦登出，只是少了个名字
 			}
 		}
 		const done = (msg: string) => {
-			authCache = null;
 			authBroken = "";
-			authState(true);
 			updateStatus(ctx);
 			return msg;
 		};
@@ -1692,7 +1692,7 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 			`可选模型: ${discovered.ids.length}（--help）· 目录条目 ${Object.keys(discovered.meta).length}${age != null ? ` · 缓存 ${age} 天前` : ""}`,
 			`当前模型: ${modelLine(selectedModel())}`,
 			`模型目录: ${CATALOG_GLOB_DIR}${discovered.catalogError ? ` · ${discovered.catalogError}` : ""}（来源：${discovered.catalogSource ?? "local_storage"}）`,
-			`登录态: ${authLabel()}（入口不靠痕迹判定，确证走 /cbc account）`,
+			`登录态: ${authLabel()}`,
 			authBroken ? `上次认证错误: ${authBroken.slice(0, 120)}` : "",
 			`通道: ${settings.transport ?? "sdk"} · SDK: ${sdkLoadedPath() ?? "未加载"}`,
 			`常驻会话: ${held ? `${held.handle.sessionId}（已递送 ${held.delivered} 条）` : "无"}${heldDirty ? " · 待重建" : ""}`,
