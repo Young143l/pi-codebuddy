@@ -288,7 +288,29 @@ export function createTranslator(output: AssistantMessage, stream: AssistantMess
 		}
 	}
 
+	// 上游断流、超时、被中断时，块可能等不到 content_block_stop。不补闭合就是一个不平衡的事件流，
+	// 工具参数还会停在半截 JSON（到 pi 侧变成静默丢参数）。按 index 升序补发 end 事件。
+	function flushOpenBlocks() {
+		if (!openBlocks.size) return;
+		for (const [index, open] of [...openBlocks.entries()].sort((a, b) => a[0] - b[0])) {
+			openBlocks.delete(index);
+			const block = output.content[open.contentIndex];
+			if (!block) continue;
+			if (block.type === "text") stream.push({ type: "text_end", contentIndex: open.contentIndex, content: block.text, partial: output });
+			else if (block.type === "thinking") stream.push({ type: "thinking_end", contentIndex: open.contentIndex, content: block.thinking, partial: output });
+			else if (block.type === "toolCall" && open.args) {
+				const done = open.args.finish();
+				// finish() 对半截 JSON 返回空 arguments + argumentsError。那种时候保住 append() 已解析出的
+				// 部分参数，别把能用的值清成 {}；pi 的契约只要求 toolcall_end 时 arguments 是有效对象。
+				if (done.arguments && Object.keys(done.arguments).length) Object.assign(block, done);
+				else if (done.argumentsError) block.argumentsError = done.argumentsError;
+				stream.push({ type: "toolcall_end", contentIndex: open.contentIndex, toolCall: block, partial: output });
+			}
+		}
+	}
+
 	function finalize() {
+		flushOpenBlocks();
 		if (stats.toolCalls > 0) output.stopReason = "toolUse"; // cbc 网关会把带 tool_use 的轮回成 end_turn
 		if (output.stopReason === "pending") output.stopReason = "stop";
 		if (stats.credit === 0) {

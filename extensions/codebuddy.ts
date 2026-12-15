@@ -66,13 +66,25 @@ const LEDGER = join(HOME, "usage.jsonl");
 const SELF_DIR = safeSelfDir();
 
 const DEFAULT_WINDOW = 200000;
-const DEFAULT_MAX_OUTPUT = 32000;
+const DEFAULT_MAX_OUTPUT = 64000;
 const DEFAULT_MODEL = "deepseek-v4.1-flash";
 /** cbc 自己缓存的平台模型目录：带倍率、真实窗口、可用 effort */
 const CATALOG_GLOB_DIR = join(homedir(), ".codebuddy", "local_storage");
 /** 认认证类失败：既可能出现在错误文本里，也可能当正常 assistant 文本回来（实测未登录时是后者：
  *  "Authentication required. Please use /login command to sign in to your account"） */
-const AUTH_FAIL = /authentication required|please use \/login|not logged in|unauthorized|401|invalid.{0,12}token|token.{0,12}expired|未登录|登录态|鉴权失败|authenticat/i;
+// 未登录的判定形状：短、开头就在报错、或明确让跑 /login。
+// 早先用裸 authenticat / 401 做匹配，会把“解释 HTTP 401 的常见原因”这类正常回答判成未登录，
+// 顺手把登录态缓存成未登录，下一轮还白报一次错。
+const AUTH_FAIL_BEGIN = /^(?:error:?|fatal:?|提示)?\s*[`'"]?\s*(authentication required|not logged in|unauthorized|invalid (?:authentication )?token|token (?:expired|invalid)|未登录|请先登录|登录已过期|登录态不可用|鉴权失败)/i;
+const AUTH_FAIL_LOGIN = /(?:please|run|use)\s+\/?login|请(?:先)?(?:运行|执行)?\s*\/?login|cbc login/i;
+const AUTH_FAIL_CRED = /credentials?(?: are)? (?:missing|invalid|expired)|凭据(?:缺失|失效|已过期|无效)/i;
+
+/** 只在文本短到更像一句系统提示时才当成未登录；max 给报错文本留宽一点 */
+function looksLikeAuthFail(text: string, max = 200): boolean {
+	const t = text.trim();
+	if (!t || t.length > max) return false;
+	return AUTH_FAIL_BEGIN.test(t) || AUTH_FAIL_LOGIN.test(t) || AUTH_FAIL_CRED.test(t);
+}
 
 let authBroken = "";
 
@@ -115,7 +127,6 @@ function authLabel(): string {
 	return confirming ? "确证中…" : "登录态未知";
 }
 const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"];
-const EFFORTS = EFFORT_ORDER as readonly string[];
 const EFFORT_BY_LEVEL: Record<string, string> = {
 	off: "minimal",
 	minimal: "minimal",
@@ -384,6 +395,9 @@ function buildModels(): unknown[] {
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 			contextWindow: window,
 			maxTokens: Math.min(maxOut, DEFAULT_MAX_OUTPUT),
+			// cbc 实测有 1h 提示缓存。不声明寿命，pi 的 cache warming 不参与（docs/models.md），
+			// 空闲久了第一条就是冷缓存。取保守端。
+			promptCache: { short: 300, long: 3600 },
 			rank: 200,
 			label: m?.credit != null ? `x${m.credit}` : "credit",
 		},
@@ -1062,6 +1076,8 @@ function streamCodebuddy(
 			const nonSystem = (collapsed.messages as unknown as Array<{ role: string } & Record<string, unknown>>).filter(m => m.role !== "system");
 			let r: TurnStats & { stderr: string; code: number | null };
 			let transportUsed: "sdk" | "cli" | "cli-fallback" = settings.transport === "cli" ? "cli" : "sdk";
+			// 常驻会话的游标提交延到确认这条 assistant 真会进 transcript 之后
+			let commitCursor: (() => void) | null = null;
 			rebuildWhy = "";
 
 			if ((settings.transport ?? "sdk") === "cli") {
@@ -1205,10 +1221,14 @@ function streamCodebuddy(
 							dropHeld("无产出");
 							throw Error(`cbc 本轮没有产出（thrown=${res.thrown ?? "no"}）`);
 						}
-						// cbc 已经知道这条 assistant，所以下一轮的起点要跳过它；同时记住对齐指纹
-						held.delivered = nonSystem.length + 1;
-						held.cursorIndex = nonSystem.length - 1;
-						held.cursor = nonSystem.length ? msgKey(nonSystem[nonSystem.length - 1] as unknown as Record<string, unknown>) : "";
+						// cbc 已经知道这条 assistant，下轮起点要跳过它；但 aborted 的 assistant 不会进
+						// pi 的 transcript，所以现在不能提交，否则下一轮白重建甚至漏发/重发
+						commitCursor = () => {
+							if (!held) return;
+							held.delivered = nonSystem.length + 1;
+							held.cursorIndex = nonSystem.length - 1;
+							held.cursor = nonSystem.length ? msgKey(nonSystem[nonSystem.length - 1] as unknown as Record<string, unknown>) : "";
+						};
 						r = { ...tr.stats, stderr: res.thrown ?? "", code: res.clean ? 0 : 1 };
 						if (res.thrown && !r.quota && /credits/i.test(res.thrown)) r.quota = res.thrown.slice(0, 300);
 					}
@@ -1230,12 +1250,16 @@ function streamCodebuddy(
 
 			// 未登录时 cbc 把提示当正常回答递回来，不拦下来就是个“什么都没说”的轮次
 			const onlyText = output.content.length === 1 && output.content[0]?.type === "text" ? String((output.content[0] as { text?: string }).text ?? "") : "";
-			if (onlyText && AUTH_FAIL.test(onlyText)) {
+			if (onlyText && looksLikeAuthFail(onlyText)) {
 				authBroken = onlyText.slice(0, 160);
 				confirmed = { in: false, user: "", at: Date.now() };
 				dropHeld("认证失败");
 				throw Error(`CodeBuddy 登录态不可用：${authBroken}\n在 pi 里跑 /cbc 走登录（或 /cbc login 直连）`);
 			}
+
+			// 到这里这条 assistant 板上钉了要进 transcript，游标才该前进
+			commitCursor?.();
+			commitCursor = null;
 
 			const hasToolCalls = output.content.some(c => c.type === "toolCall");
 			if (!hasToolCalls && output.content.length === 0) {
@@ -1278,9 +1302,13 @@ function streamCodebuddy(
 			const aborted = options?.signal?.aborted || errText(e) === "aborted";
 			output.stopReason = aborted ? "aborted" : "error";
 			output.errorMessage = redact(errText(e));
-			if (aborted) output.errorMessage = "已中断";
+			if (aborted) {
+				output.errorMessage = "已中断";
+				// cbc 已经把这条 assistant 记进自己的历史，pi 这边却不落盘；不重建下一轮就会重发或漏发
+				dropHeld("已中断");
+			}
 			lastError = output.errorMessage ?? "unknown";
-			if (!aborted && AUTH_FAIL.test(output.errorMessage ?? "") && !output.errorMessage?.startsWith("CodeBuddy 登录态不可用")) {
+			if (!aborted && looksLikeAuthFail(output.errorMessage ?? "", 400) && !output.errorMessage?.startsWith("CodeBuddy 登录态不可用")) {
 				authBroken = (output.errorMessage ?? "").slice(0, 160);
 				output.errorMessage = `CodeBuddy 登录态不可用：${authBroken}\n在 pi 里跑 /cbc 走登录（或 /cbc login 直连）`;
 			}
@@ -1385,8 +1413,8 @@ export default async function (pi: ExtensionAPI) {
 		pruneRuns();
 		// 新会话 / 恢复 / fork / reload 都不能接着用上一个会话的 cbc 历史
 		dropHeld("会话切换");
-		if (ctx.model?.provider === PROVIDER) {
-			// 后台确证登录态，不等它：拿结果时再刷状态栏
+		if (ctx.model?.provider === PROVIDER && ctx.mode !== "print") {
+			// 后台确证登录态，不等它：拿结果时再刷状态栏。print 模式不起这个进程（每跑一次 -p 就多一个几百 MB 的子进程）
 			void confirmAuth()
 				.then(() => updateStatus(ctx))
 				.catch(() => {});

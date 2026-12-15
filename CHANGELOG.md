@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.6.1 - 2026-12-14
+
+代码审查后的修正：断流补闭合、中断后游标不错位、未登录误判收紧、`-p` 不再白拉子进程。
+
+- 翻译层在 `finalize()` 里补发没等到 `content_block_stop` 的块：text/thinking 补 `*_end`，tool 补 `toolcall_end`。上游断流/超时/中断时不再是不平衡的事件流，工具参数也不会停在半截 JSON。
+- 半截 JSON 的 tool 参数保留 `append()` 已解析出的部分值（`argumentsError` 照写），不再把能用的值清成 `{}`。
+- 常驻游标改到「确认这轮 assistant 会进 transcript」之后再提交（`commitCursor`）；abort 分支补 `dropHeld("已中断")`。以前 Ctrl-C 之后下一轮游标错位，白重建或漏发/重发。
+- 未登录判定收紧：改用 `looksLikeAuthFail()`，限长度、要求是报错开头或明确让 `login`。以前 `AUTH_FAIL` 里的裸 `authenticat`/`401` 能把「解释 HTTP 401」这种正常回答判成未登录，还把登录态缓存成未登录。
+- `session_start` 的后台登录态确证只在有 UI 的模式跑（`ctx.mode !== "print"`），每条 `pi -p` 不再多起一个几百 MB 的子进程。
+- 模型条目加 `promptCache: { short: 300, long: 3600 }`，pi 的 cache warming 开始参与；`DEFAULT_MAX_OUTPUT` 32000 → 64000，留出的上下文 room 不再被卡太死。
+- 删死代码 `EFFORTS`。
+
 ## 2.6.0 - 2026-12-14
 
 登录态改成「后台确证 + 操作前刷新」，删掉目录痕迹判定。
