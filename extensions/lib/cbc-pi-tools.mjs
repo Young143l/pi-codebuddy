@@ -31,10 +31,11 @@ function send(msg) {
   process.stdout.write(JSON.stringify(msg) + "\n");
 }
 
+process.stdin.setEncoding("utf8");
 process.stdin.resume();
 let buf = "";
 process.stdin.on("data", chunk => {
-  buf += chunk.toString();
+  buf += chunk;
   let nl;
   while ((nl = buf.indexOf("\n")) >= 0) {
     const line = buf.slice(0, nl).trim();

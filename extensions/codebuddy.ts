@@ -334,8 +334,10 @@ function spawnText(bin: string, args: string[], cwd: string, timeoutMs: number):
 			killGroup(child, "SIGKILL");
 			reject(Error("timeout"));
 		}, timeoutMs);
-		child.stdout.on("data", d => (out += d.toString()));
-		child.stderr.on("data", d => (err += d.toString()));
+		child.stdout.setEncoding("utf8");
+		child.stderr.setEncoding("utf8");
+		child.stdout.on("data", d => (out += d));
+		child.stderr.on("data", d => (err += d));
 		child.on("error", e => {
 			clearTimeout(timer);
 			reject(e);
@@ -782,8 +784,10 @@ function runTurn(params: {
 		child.stdin.write(JSON.stringify(userLine(params.prompt, params.images)) + "\n");
 		child.stdin.end();
 
-		child.stdout.on("data", chunk => {
-			buf += chunk.toString();
+		// UTF-8 解码不能自己做：汉字跨 chunk 边界会被劈成两半变替换符，行也对不上
+		child.stdout.setEncoding("utf8");
+		child.stdout.on("data", (chunk: string) => {
+			buf += chunk;
 			let nl;
 			while ((nl = buf.indexOf("\n")) >= 0) {
 				const line = buf.slice(0, nl).trim();
@@ -798,7 +802,8 @@ function runTurn(params: {
 				tr.onRow(row);
 			}
 		});
-		child.stderr.on("data", d => (stderr += d.toString()));
+		child.stderr.setEncoding("utf8");
+		child.stderr.on("data", d => (stderr += d));
 		child.on("error", e => finish(Error(`启动 cbc 失败: ${errText(e)}`)));
 		child.on("close", code => {
 			res_code = code;
@@ -851,14 +856,6 @@ let heldDirty = true;
 /** 本轮是否刚重建过常驻会话，以及为什么（进账本，排「重建有没有生效」全靠它） */
 let rebuildWhy = "";
 let lastSdkThrown: string | undefined;
-
-function msgHash(m: unknown): string {
-	try {
-		return hashStr(JSON.stringify(m));
-	} catch {
-		return "?";
-	}
-}
 
 /** 只对“内容”做指纹，不拿整棵对象：pi 会往消息上补存盘字段（usage / details 等），
  *  整块 JSON 哈希会把这些变动当成历史被改，导致每轮白重建 */
@@ -1104,6 +1101,7 @@ function streamCodebuddy(
 				if (!loaded.mod) {
 					// SDK 拉不起来（没装 / 路径变了）：本轮退回单次，不阻断对话
 					lastNote = `SDK 不可用，本轮回退单次：${loaded.error}`;
+					transportUsed = "cli-fallback";
 					r = await runTurn({
 						cli: spec,
 						modelId: physical,
@@ -1448,6 +1446,9 @@ export default async function (pi: ExtensionAPI) {
 		if (activeProvider === PROVIDER) {
 			// 档位从 /cbc 切时已经重建过；这里管的是 /model 重选与跨 provider 切回来
 			dropHeld("换模型");
+		} else if (held) {
+			// 切走也要关：常驻会话是一个 SDK 子进程，留在后台会占着几百 MB 内存
+			dropHeld("离开 cbc");
 		}
 		// 无条件刷新：切走时 updateStatus 会把 footer 状态清掉，否则底栏一直挂着
 		updateStatus(ctx);
@@ -1749,30 +1750,31 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 
 /** 当前会话的模型 provider；用来判断 footer 状态该显示还是清空 */
 let activeProvider = "";
+/** 上一次发给 footer 的文本；同一个值不重复 emit（非 cbc 下也就不用每轮发清空） */
+let lastStatus: string | null = null;
 
 function updateStatus(ctx: { ui: { setStatus(key: string, text?: string): void } }): void {
 	// footer 状态是持久的：只显示不显式清掉，切到别的模型后还会一直挂着
+	let text: string | undefined;
 	if (activeProvider !== PROVIDER) {
-		ctx.ui.setStatus("codebuddy", undefined);
-		return;
+		text = undefined;
+	} else if (authBroken) {
+		text = "cbc 登录态异常 · 跑 /cbc 登录";
+	} else if (confirmed && !confirmed.in) {
+		// 只有「确证过是未登录」才报未登录；光看目录痕迹会误报（登出不删会话档）
+		text = "cbc 未登录 · 跑 /cbc 登录";
+	} else if (!discovered.version) {
+		text = "cbc 不可用";
+	} else {
+		const id = selectedModel();
+		const cr = metaOf(id)?.credit;
+		const tail = `${settings.transport === "cli" ? "cli" : "sdk"} · ${round2(sessionCredit)}cr/${sessionCalls}轮`;
+		text = `cbc ${id}${cr != null ? ` x${cr}` : ""} · ${tail}`;
 	}
-	if (authBroken) {
-		ctx.ui.setStatus("codebuddy", "cbc 登录态异常 · 跑 /cbc 登录");
-		return;
-	}
-	// 只有「确证过是未登录」才报未登录；光看目录痕迹会误报（登出不删会话档）
-	if (confirmed && !confirmed.in) {
-		ctx.ui.setStatus("codebuddy", "cbc 未登录 · 跑 /cbc 登录");
-		return;
-	}
-	if (!discovered.version) {
-		ctx.ui.setStatus("codebuddy", "cbc 不可用");
-		return;
-	}
-	const id = selectedModel();
-	const cr = metaOf(id)?.credit;
-	let tail = `${settings.transport === "cli" ? "cli" : "sdk"} · ${round2(sessionCredit)}cr/${sessionCalls}轮`;
-	ctx.ui.setStatus("codebuddy", `cbc ${id}${cr != null ? ` x${cr}` : ""} · ${tail}`);
+	const next = text ?? null;
+	if (next === lastStatus) return;
+	lastStatus = next;
+	ctx.ui.setStatus("codebuddy", text);
 }
 
 /** 明细行里那串数字压短：3.8K漏 / 3.1K中 → 104出 */

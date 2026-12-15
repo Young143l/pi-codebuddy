@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.6.3 - 2026-12-15
+
+复查补的四处：切走模型关常驻会话、回退通道记对、UTF-8 分块解码、footer 去重。
+
+- `model_select` 切离 codebuddy 时也 `dropHeld("离开 cbc")`：之前只在切进来时关，切到别的模型后常驻 SDK 子进程（几百 MB）还挂在后台，直到切回或退出。
+- SDK 加载失败回退单次时账本 `transport` 记成 `cli-fallback`（之前沿用了初始值 `sdk`，账本看通道是错的）。
+- CLI 子进程的 stdout/stderr 与 shim stdin 改用 `setEncoding("utf8")`：按 chunk `toString()` 会把跨块边界的汉字劈成替换符或让 JSON 行解析失败。
+- `updateStatus` 只在文案真变化时才 `setStatus`；非 cbc 模型下不再每轮重复发清空事件。非 cbc 模型下也顺带清一次。
+- 删死代码 `msgHash`。
+
 ## 2.6.2 - 2026-12-14
 
 切到别的模型后底栏（footer status）不再挂着 cbc 的状态。
