@@ -1257,15 +1257,15 @@ function streamCodebuddy(
 				throw Error(`CodeBuddy 登录态不可用：${authBroken}\n在 pi 里跑 /cbc 走登录（或 /cbc login 直连）`);
 			}
 
-			// 到这里这条 assistant 板上钉了要进 transcript，游标才该前进
-			commitCursor?.();
-			commitCursor = null;
-
 			const hasToolCalls = output.content.some(c => c.type === "toolCall");
 			if (!hasToolCalls && output.content.length === 0) {
 				const tail = redact((r.stderr || "").trim().slice(-400));
 				throw Error(`cbc 本轮没有产出（exit=${r.code}，rows=${r.rows}）${tail ? ` stderr: ${tail}` : ""}`);
 			}
+
+			// 到这里这条 assistant 板上钉了要进 transcript，游标才该前进
+			commitCursor?.();
+			commitCursor = null;
 			if (hasToolCalls) output.stopReason = "toolUse"; // cbc 网关有时把带 tool_use 的轮回成 end_turn
 			if (output.stopReason === "pending") output.stopReason = "stop";
 
@@ -1413,13 +1413,15 @@ export default async function (pi: ExtensionAPI) {
 		pruneRuns();
 		// 新会话 / 恢复 / fork / reload 都不能接着用上一个会话的 cbc 历史
 		dropHeld("会话切换");
-		if (ctx.model?.provider === PROVIDER && ctx.mode !== "print") {
+		activeProvider = ctx.model?.provider ?? "";
+		if (activeProvider === PROVIDER && ctx.mode !== "print") {
 			// 后台确证登录态，不等它：拿结果时再刷状态栏。print 模式不起这个进程（每跑一次 -p 就多一个几百 MB 的子进程）
 			void confirmAuth()
 				.then(() => updateStatus(ctx))
 				.catch(() => {});
-			updateStatus(ctx);
 		}
+		// 非 cbc 启动时也要走一遍，把上一会话残留的 footer 状态清掉
+		updateStatus(ctx);
 	});
 
 	// SDK 子进程是会话级资源：退出、重载、换会话都得关掉，不然会漏常驻进程
@@ -1438,15 +1440,17 @@ export default async function (pi: ExtensionAPI) {
 	});
 
 	pi.on("turn_end", async (_event, ctx) => {
-		if (ctx.model?.provider === PROVIDER) updateStatus(ctx);
+		updateStatus(ctx);
 	});
 
 	pi.on("model_select", async (event, ctx) => {
-		if (event.model?.provider === PROVIDER) {
+		activeProvider = event.model?.provider ?? "";
+		if (activeProvider === PROVIDER) {
 			// 档位从 /cbc 切时已经重建过；这里管的是 /model 重选与跨 provider 切回来
 			dropHeld("换模型");
-			updateStatus(ctx);
 		}
+		// 无条件刷新：切走时 updateStatus 会把 footer 状态清掉，否则底栏一直挂着
+		updateStatus(ctx);
 	});
 
 	// 压缩 / fork / 改分支都不会重生 runtime，必须自己标脏重建
@@ -1743,7 +1747,15 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 	return `不认识 /cbc ${sub}（可用：model / credit / transport / session / account / login / logout / doctor，不带参数开菜单；强度跟随 pi 的 /thinking）`;
 }
 
+/** 当前会话的模型 provider；用来判断 footer 状态该显示还是清空 */
+let activeProvider = "";
+
 function updateStatus(ctx: { ui: { setStatus(key: string, text?: string): void } }): void {
+	// footer 状态是持久的：只显示不显式清掉，切到别的模型后还会一直挂着
+	if (activeProvider !== PROVIDER) {
+		ctx.ui.setStatus("codebuddy", undefined);
+		return;
+	}
 	if (authBroken) {
 		ctx.ui.setStatus("codebuddy", "cbc 登录态异常 · 跑 /cbc 登录");
 		return;

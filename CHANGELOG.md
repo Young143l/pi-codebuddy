@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.6.2 - 2026-12-14
+
+切到别的模型后底栏（footer status）不再挂着 cbc 的状态。
+
+- `model_select` 原来只在**新模型**是 codebuddy 时刷新状态，切走时什么都不做；pi 的 footer 状态是持久的，不显式 `setStatus(key, undefined)` 就一直留着。现在记录 `activeProvider`，`updateStatus()` 在非 cbc 模型下清空状态，`session_start` 与 `model_select` 都无条件走一遍刷新。
+- 顺带把 `commitCursor` 挪到「空产出抛错」检查之后，避免 cbc 返回 clean 却无内容时游标提前前进。
+
 ## 2.6.1 - 2026-12-14
 
 代码审查后的修正：断流补闭合、中断后游标不错位、未登录误判收紧、`-p` 不再白拉子进程。
