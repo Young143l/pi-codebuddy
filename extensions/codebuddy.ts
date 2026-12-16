@@ -1069,7 +1069,7 @@ function streamCodebuddy(
 			);
 
 			const effort = pickEffort(meta, options);
-			const timeoutSec = settings.timeoutSec ?? 300;
+			const timeoutSec = settings.timeoutSec ?? 180;
 			const nonSystem = (collapsed.messages as unknown as Array<{ role: string } & Record<string, unknown>>).filter(m => m.role !== "system");
 			let r: TurnStats & { stderr: string; code: number | null };
 			let transportUsed: "sdk" | "cli" | "cli-fallback" = settings.transport === "cli" ? "cli" : "sdk";
@@ -1555,6 +1555,8 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 		settings.model = arg;
 		saveSettings(settings);
 		register();
+		dropHeld("换档");
+		updateStatus(ctx);
 		return `已切到 ${modelLine(arg)}\n模型名不写进会话，换模型仍走 /model 的 codebuddy/cbc`;
 	}
 
@@ -1827,6 +1829,7 @@ async function cbcMenu(ctx: ExtensionCommandContext): Promise<void> {
 			settings.model = id;
 			saveSettings(settings);
 			register();
+			dropHeld("换档");
 			updateStatus(ctx);
 			ctx.ui.notify(`已切到 ${modelLine(id)}`, "info");
 			continue;

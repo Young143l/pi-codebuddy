@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.6.4 - 2026-12-16
+
+修 cbc 输出偶尔在最后一行中间多出换行的问题，顺带两处小修。
+
+- 换行根因：包内 CLI 的 `StreamEventConverter` 收到 `finish_reason` 时会先 `content_block_stop` 并把 `textBlockStarted` 置 false；同一尾块的文本走独立的 `output_text_delta` 事件稍后到达，于是它用同一个 index 又发一次 `content_block_start`。翻译层以前见一次 `content_block_start` 就新建一个块，pi 按块渲染成两段，看起来就是行中多了一个换行。
+- `cbc-translate.ts`：`content_block_start` 的 text/thinking 如果紧邻上一个同型块，直接接回那一块（不新建）；`finalize()` 再补一遍相邻同型块合并兜底。流式路径和 `assistant` 整块回放路径都覆盖。
+- `timeoutSec` 默认值统一为 180s（之前代码里是 300，README 与 `/cbc doctor` 都写 180）。
+- `/cbc model <id>` 与菜单换模型后立即 `dropHeld("换档")` 关掉旧常驻会话，不再等下一轮因指纹变化才关。
+
 ## 2.6.3 - 2026-12-15
 
 复查补的四处：切走模型关常驻会话、回退通道记对、UTF-8 分块解码、footer 去重。

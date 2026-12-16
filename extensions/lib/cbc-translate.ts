@@ -134,10 +134,23 @@ export function createTranslator(output: AssistantMessage, stream: AssistantMess
 		if (event.type === "content_block_start") {
 			const cb = (event.content_block ?? {}) as Record<string, unknown>;
 			if (cb.type === "text") {
+				// 上游 StreamEventConverter 收到 finish_reason 会先 stop 掉文本块并把 textBlockStarted 置 false，
+				// 同一尾块的 output_text_delta 晚一步到，用同一个 index 又发一次 content_block_start。
+				// 接回上一个文本块，否则 pi 会按两个块渲染，行中间多出一个换行。
+				const last = output.content[output.content.length - 1];
+				if (last?.type === "text") {
+					openBlocks.set(event.index as number, { contentIndex: output.content.length - 1 });
+					return;
+				}
 				output.content.push({ type: "text", text: "" });
 				openBlocks.set(event.index as number, { contentIndex: output.content.length - 1 });
 				stream.push({ type: "text_start", contentIndex: output.content.length - 1, partial: output });
 			} else if (cb.type === "thinking") {
+				const last = output.content[output.content.length - 1];
+				if (last?.type === "thinking") {
+					openBlocks.set(event.index as number, { contentIndex: output.content.length - 1 });
+					return;
+				}
 				output.content.push({ type: "thinking", thinking: "", thinkingSignature: "" });
 				openBlocks.set(event.index as number, { contentIndex: output.content.length - 1 });
 				stream.push({ type: "thinking_start", contentIndex: output.content.length - 1, partial: output });
@@ -309,8 +322,21 @@ export function createTranslator(output: AssistantMessage, stream: AssistantMess
 		}
 	}
 
+	function mergeAdjacent() {
+		// 兜底：不管哪条路径喂进来，相邻同型块都合成一块（pi 按块渲染，拆开就会出现换行）
+		const merged: typeof output.content = [];
+		for (const b of output.content) {
+			const last = merged[merged.length - 1];
+			if (b.type === "text" && last?.type === "text") last.text += b.text;
+			else if (b.type === "thinking" && last?.type === "thinking") last.thinking += b.thinking;
+			else merged.push(b);
+		}
+		if (merged.length !== output.content.length) output.content.splice(0, output.content.length, ...merged);
+	}
+
 	function finalize() {
 		flushOpenBlocks();
+		mergeAdjacent();
 		if (stats.toolCalls > 0) output.stopReason = "toolUse"; // cbc 网关会把带 tool_use 的轮回成 end_turn
 		if (output.stopReason === "pending") output.stopReason = "stop";
 		if (stats.credit === 0) {
