@@ -72,18 +72,21 @@ const DEFAULT_MODEL = "deepseek-v4.1-flash";
 const CATALOG_GLOB_DIR = join(homedir(), ".codebuddy", "local_storage");
 /** 认认证类失败：既可能出现在错误文本里，也可能当正常 assistant 文本回来（实测未登录时是后者：
  *  "Authentication required. Please use /login command to sign in to your account"） */
-// 未登录的判定形状：短、开头就在报错、或明确让跑 /login。
-// 早先用裸 authenticat / 401 做匹配，会把“解释 HTTP 401 的常见原因”这类正常回答判成未登录，
-// 顺手把登录态缓存成未登录，下一轮还白报一次错。
-const AUTH_FAIL_BEGIN = /^(?:error:?|fatal:?|提示)?\s*[`'"]?\s*(authentication required|not logged in|unauthorized|invalid (?:authentication )?token|token (?:expired|invalid)|未登录|请先登录|登录已过期|登录态不可用|鉴权失败)/i;
-const AUTH_FAIL_LOGIN = /(?:please|run|use)\s+\/?login|请(?:先)?(?:运行|执行)?\s*\/?login|cbc login/i;
-const AUTH_FAIL_CRED = /credentials?(?: are)? (?:missing|invalid|expired)|凭据(?:缺失|失效|已过期|无效)/i;
+// 未登录时 cbc 会把系统提示当正常 assistant 文本递回来，实测原文：
+//   "Authentication required. Please use /login command to sign in to your account"
+// 正常回答也会带 login / 未登录 / 401 这些词，所以只能按「整句形态」认：
+//   - 英文：认证错误短语打头并紧跟句末标点或结束，或明确让去 /login
+//   - 中文：整段就是未登录/请先登录这类短指令，不认「未登录时会…」这种正文开头
+const AUTH_FAIL_EN = /^(?:error:?|fatal:?|提示)?\s*[`'"]?\s*(?:authentication required|not logged in|unauthorized|invalid (?:authentication )?token|token (?:expired|invalid))\s*(?:[.!！。:：;；]|$)/i;
+const AUTH_FAIL_LOGIN = /\b(?:please\s+)?(?:use|run)\s+\/login\b|请(?:先)?(?:运行|执行|使用|用)?\s*\/login/i;
+const AUTH_FAIL_ZH = /^(?:未登录|请先登录|登录已过期|登录态不可用|鉴权失败)\s*[。.!！，,：:;；]?\s*(?:请(?:先)?(?:重新)?登录|请(?:运行|执行|使用|用)\s*\/?login)?\s*$/i;
+const AUTH_FAIL_CRED = /\bcredentials?(?: are)? (?:missing|invalid|expired)\b|凭据(?:缺失|失效|已过期|无效)/i;
 
 /** 只在文本短到更像一句系统提示时才当成未登录；max 给报错文本留宽一点 */
-function looksLikeAuthFail(text: string, max = 200): boolean {
+export function looksLikeAuthFail(text: string, max = 200): boolean {
 	const t = text.trim();
 	if (!t || t.length > max) return false;
-	return AUTH_FAIL_BEGIN.test(t) || AUTH_FAIL_LOGIN.test(t) || AUTH_FAIL_CRED.test(t);
+	return AUTH_FAIL_EN.test(t) || AUTH_FAIL_LOGIN.test(t) || AUTH_FAIL_ZH.test(t) || AUTH_FAIL_CRED.test(t);
 }
 
 let authBroken = "";
@@ -227,8 +230,10 @@ function parseModelIds(help: string): string[] {
 		.filter(Boolean);
 }
 
-function parseCredit(raw?: string): number | undefined {
-	const m = (raw ?? "").match(/x\s*([0-9]+(?:\.[0-9]+)?)/);
+/** cbc 的 credits 字段是 "x0.29 credits" 这种字符串（SDK 与 local_storage 同形），也可能是数字 */
+function parseCredit(raw?: unknown): number | undefined {
+	if (typeof raw === "number") return Number.isFinite(raw) ? raw : undefined;
+	const m = String(raw ?? "").match(/x\s*([0-9]+(?:\.[0-9]+)?)/);
 	return m ? Number(m[1]) : undefined;
 }
 
@@ -946,12 +951,13 @@ async function refreshCatalog(session: any): Promise<void> {
 		for (const m of raw) {
 			const id = String(m.id ?? "");
 			if (!id) continue;
-			const rate = typeof m.credits === "number" ? m.credits : Number(String(m.credits ?? "").replace(/^x/, ""));
 			const reasoning = m.reasoning as { supportedEfforts?: string[]; defaultEffort?: string } | undefined;
 			meta[id] = {
 				id,
 				name: m.name ? String(m.name) : id,
-				credit: Number.isFinite(rate) ? rate : undefined,
+				// 之前用 Number(String(m.credits).replace(/^x/, ""))：SDK 返回的是 "x0.29 credits"，
+				// Number(...) 得 NaN，于是整个目录 credit 变 undefined，按倍率排序/显示全丢
+				credit: parseCredit(m.credits),
 				window: typeof m.maxInputTokens === "number" ? m.maxInputTokens : undefined,
 				maxOutput: typeof m.maxOutputTokens === "number" ? m.maxOutputTokens : undefined,
 				images: m.supportsImages === true,
@@ -1257,6 +1263,8 @@ function streamCodebuddy(
 
 			const hasToolCalls = output.content.some(c => c.type === "toolCall");
 			if (!hasToolCalls && output.content.length === 0) {
+				// clean 但无内容时 held 的游标还停在旧位置，cbc 其实已收过这轮用户消息，不重建下轮会重发
+				dropHeld("无产出");
 				const tail = redact((r.stderr || "").trim().slice(-400));
 				throw Error(`cbc 本轮没有产出（exit=${r.code}，rows=${r.rows}）${tail ? ` stderr: ${tail}` : ""}`);
 			}

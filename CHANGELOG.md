@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.6.5 - 2026-12-17
+
+修三处小缺陷：未登录误判、无产出不重建、SDK 目录刷新后倍率丢失。
+
+- `looksLikeAuthFail` 收紧：删掉裸 `cbc login` 分支（正常回答“在 pi 里运行 /cbc login 即可登录”会被判成未登录并缓存 `confirmed=false`），中文改成整句匹配（“未登录”/“请先登录”这类短指令才算，不认“未登录时会返回 401”），英文认证短语后要求句末标点或结束。
+- 空产出抛错前补 `dropHeld("无产出")`：clean 但无内容时游标不再停在旧位置，避免下一轮重发上一条失败消息。
+- `parseCredit` 兼容 SDK 目录的 `"x0.29 credits"` 字符串（之前 `refreshCatalog` 用 `Number("0.29 credits")` 得 NaN，SDK 目录合并后把所有 `credit` 覆盖成 `undefined`，导致首轮后模型列表与 `/cbc` 不显示倍率）；`parseCredit` 同时接受数字类型。
+
 ## 2.6.4 - 2026-12-16
 
 修 cbc 输出偶尔在最后一行中间多出换行的问题，顺带两处小修。
