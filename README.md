@@ -70,7 +70,7 @@ cd ~/.pi/agent/git/github.com/Young143l/pi-codebuddy && npm run smoke
 | `timeoutSec` | 180 | 单轮硬超时；到点回退单次通道，回退那次至少给 60s |
 | `images` | `true` | 置 `false` 则任何情况下都不递图；否则按目录 `supportsImages` 自动判定 |
 | `lean` | `true` | 置 `false` 则保留 cbc 自己的注入（实测每轮多约 1.6 万 token） |
-| `window` / `maxOutput` | 空 | 按档覆盖上下文窗口与输出钳位，优先于目录值 |
+| `window` / `maxOutput` | 空 | 按档手工覆盖上下文窗口与输出上限，优先于目录值（运行中学到的兜底值自动写在 `learned` 下，不占这两个键） |
 | `extraEnv` | 空 | 额外塞给子进程的环境变量 |
 | `sdkPath` | 自动 | 指定 SDK 入口。`bin` 与 `budgetTotal` 已废弃（外部 cbc 不参与、总额度不再统计），读到也忽略 |
 
@@ -100,7 +100,7 @@ cd pi-codebuddy && npm install && npm run smoke
 pi install ./            # 本地目录安装不会自动装依赖，所以上一步的 npm install 不能省
 ```
 
-发版：改代码 → `npm run smoke` → 提 `CHANGELOG.md` 与 `package.json` 版本 → `git tag vX.Y.Z && git push origin main vX.Y.Z` → `pi install git:github.com/Young143l/pi-codebuddy@vX.Y.Z`。
+发版：改代码 → `npm test`（单测 + smoke）→ 提 `CHANGELOG.md` 与 `package.json` 版本 → `git tag vX.Y.Z && git push origin main vX.Y.Z` → `pi install git:github.com/Young143l/pi-codebuddy@vX.Y.Z`。
 
 ## 限制
 

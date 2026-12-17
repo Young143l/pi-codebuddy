@@ -23,5 +23,5 @@ jobs:
       - name: 装依赖
         run: npm ci
 
-      - name: 自检（不调模型、不花额度）
-        run: npm run smoke
+      - name: 单测 + 自检（不调模型、不花额度）
+        run: npm test

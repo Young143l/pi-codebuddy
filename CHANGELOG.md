@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.6.6 - 2026-12-17
+
+修输出上限与手工覆盖通道，补上仓内单测。
+
+- `buildModels()` 的 `maxTokens` 不再钳到 64K，直接取目录值：`deepseek-v4.1-flash` 是 128K，pi 的 `/model`、`--list-models` 与 `/cbc model` 显示一致（此前 pi 侧声明 64K，和列表 128K 对不上；pi 的 `isRecoverableLength` 也按这个值判断截断重试）。
+- `settings.json` 的 `window`/`maxOutput` 手工覆盖真正生效：优先级改为手工覆盖 > 目录 > 学到的兜底 > 默认；自动学到的值改写到 `learned` 下，不再与手工覆盖混用同一个键。目录缺值时按字段分别回落（如缺输出上限回落 64K）。
+- `looksLikeAuthFail` 的 `/login` 提示中英文都锚定行首，正文里出现 `use /login`、`run /login` 不再误判未登录；`modelLine` 对来源是默认值的档加 `(默认)` 标记；修正三处文案（重装命令去掉 `@v2.0.0`、`/cbc` 描述、`/cbc window` 提示）。
+- 新增 `extensions/lib/cbc-rules.ts`（纯规则函数：未登录判定、倍率解析、`resolveBudget`）与 `test/rules.test.mts`；`npm test` 先跑单测再跑 smoke，CI 同步改为 `npm test`；加 `tsx` 开发依赖。
+
 ## 2.6.5 - 2026-12-17
 
 修三处小缺陷：未登录误判、无产出不重建、SDK 目录刷新后倍率丢失。

@@ -54,6 +54,7 @@ import {
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { createTranslator, type TurnStats } from "./lib/cbc-translate.ts";
 import { accountInfo, bundledCli, closeSdk, createSdkSession, loadSdk, sdkLoadedPath, sdkLogin, sdkLogout, sdkRawModels, sdkSendTurn, setShimArgs, type SdkHandle } from "./lib/cbc-sdk.ts";
+import { DEFAULT_MAX_OUTPUT, looksLikeAuthFail, parseCredit, resolveBudget } from "./lib/cbc-rules.ts";
 
 const PROVIDER = "codebuddy";
 const API = "codebuddy-cli";
@@ -65,29 +66,11 @@ const SETTINGS_FILE = join(HOME, "settings.json");
 const LEDGER = join(HOME, "usage.jsonl");
 const SELF_DIR = safeSelfDir();
 
-const DEFAULT_WINDOW = 200000;
-const DEFAULT_MAX_OUTPUT = 64000;
 const DEFAULT_MODEL = "deepseek-v4.1-flash";
 /** cbc 自己缓存的平台模型目录：带倍率、真实窗口、可用 effort */
 const CATALOG_GLOB_DIR = join(homedir(), ".codebuddy", "local_storage");
-/** 认认证类失败：既可能出现在错误文本里，也可能当正常 assistant 文本回来（实测未登录时是后者：
- *  "Authentication required. Please use /login command to sign in to your account"） */
-// 未登录时 cbc 会把系统提示当正常 assistant 文本递回来，实测原文：
-//   "Authentication required. Please use /login command to sign in to your account"
-// 正常回答也会带 login / 未登录 / 401 这些词，所以只能按「整句形态」认：
-//   - 英文：认证错误短语打头并紧跟句末标点或结束，或明确让去 /login
-//   - 中文：整段就是未登录/请先登录这类短指令，不认「未登录时会…」这种正文开头
-const AUTH_FAIL_EN = /^(?:error:?|fatal:?|提示)?\s*[`'"]?\s*(?:authentication required|not logged in|unauthorized|invalid (?:authentication )?token|token (?:expired|invalid))\s*(?:[.!！。:：;；]|$)/i;
-const AUTH_FAIL_LOGIN = /\b(?:please\s+)?(?:use|run)\s+\/login\b|请(?:先)?(?:运行|执行|使用|用)?\s*\/login/i;
-const AUTH_FAIL_ZH = /^(?:未登录|请先登录|登录已过期|登录态不可用|鉴权失败)\s*[。.!！，,：:;；]?\s*(?:请(?:先)?(?:重新)?登录|请(?:运行|执行|使用|用)\s*\/?login)?\s*$/i;
-const AUTH_FAIL_CRED = /\bcredentials?(?: are)? (?:missing|invalid|expired)\b|凭据(?:缺失|失效|已过期|无效)/i;
-
-/** 只在文本短到更像一句系统提示时才当成未登录；max 给报错文本留宽一点 */
-export function looksLikeAuthFail(text: string, max = 200): boolean {
-	const t = text.trim();
-	if (!t || t.length > max) return false;
-	return AUTH_FAIL_EN.test(t) || AUTH_FAIL_LOGIN.test(t) || AUTH_FAIL_ZH.test(t) || AUTH_FAIL_CRED.test(t);
-}
+/** 未登录判定/倍率解析/上限优先级在 lib/cbc-rules.ts（纯函数，单测直接导入），这里再导出一次兼容旧引用 */
+export { looksLikeAuthFail };
 
 let authBroken = "";
 
@@ -143,8 +126,11 @@ const EFFORT_BY_LEVEL: Record<string, string> = {
 interface CbcSettings {
 	model?: string;
 	timeoutSec?: number;
+	/** 手工覆盖：按档指定上下文窗口/输出上限，优先于目录值。自动学到的兜底值在 learned 下 */
 	window?: Record<string, number>;
 	maxOutput?: Record<string, number>;
+	/** 运行中从 cbc usage 学到的兜底值（只在目录缺这档时写入） */
+	learned?: Record<string, { window?: number; maxOutput?: number }>;
 	images?: boolean;
 	/** 已废弃：本包只用 @tencent-ai/agent-sdk 自带的 CLI，读到也忽略 */
 	bin?: string;
@@ -230,13 +216,6 @@ function parseModelIds(help: string): string[] {
 		.filter(Boolean);
 }
 
-/** cbc 的 credits 字段是 "x0.29 credits" 这种字符串（SDK 与 local_storage 同形），也可能是数字 */
-function parseCredit(raw?: unknown): number | undefined {
-	if (typeof raw === "number") return Number.isFinite(raw) ? raw : undefined;
-	const m = String(raw ?? "").match(/x\s*([0-9]+(?:\.[0-9]+)?)/);
-	return m ? Number(m[1]) : undefined;
-}
-
 /**
  * 读 cbc 缓存的模型目录（~/.codebuddy/local_storage/entry_*.info）。
  * 这份目录才有每档的倍率、真实输入/输出上限、可用 effort 与图片支持；
@@ -303,7 +282,7 @@ async function discover(): Promise<typeof discovered> {
 			bin: null,
 			meta: cat.meta,
 			storedAt: cat.storedAt,
-			error: "包内 CLI 没找到：@tencent-ai/agent-sdk 没装上（安装时装依赖失败或路径不对）。重跑 `pi install git:github.com/Young143l/pi-codebuddy@v2.0.0`，或在包目录里 `npm install && npm run smoke`",
+			error: "包内 CLI 没找到：@tencent-ai/agent-sdk 没装上（安装时装依赖失败或路径不对）。重跑 `pi install git:github.com/Young143l/pi-codebuddy`，或在包目录里 `npm install && npm run smoke`",
 			catalogError: cat.error,
 		};
 		return discovered;
@@ -372,14 +351,15 @@ function metaOf(id: string): CbcModelMeta | undefined {
 	return discovered.meta[id];
 }
 
-/** 倍率 / 窗口 / 图片能力一律取目录，没目录才用默认与手工覆盖 */
-/** 目录值优先，其次学到兜底，最后默认；输出同理 */
+/** 优先级：手工覆盖（settings.window/maxOutput） > 目录 > 学到的兜底（settings.learned） > 默认 */
 function effectiveBudget(id: string): { window: number; maxOut: number; src: string } {
 	const m = metaOf(id);
-	if (m?.window) return { window: m.window, maxOut: m.maxOutput ?? DEFAULT_MAX_OUTPUT, src: "目录" };
-	const w = settings.window?.[id];
-	if (w) return { window: w, maxOut: settings.maxOutput?.[id] ?? DEFAULT_MAX_OUTPUT, src: "学到兜底" };
-	return { window: DEFAULT_WINDOW, maxOut: DEFAULT_MAX_OUTPUT, src: "默认值" };
+	const L = settings.learned?.[id];
+	return resolveBudget({
+		manual: { window: settings.window?.[id], maxOutput: settings.maxOutput?.[id] },
+		catalog: { window: m?.window, maxOutput: m?.maxOutput },
+		learned: { window: L?.window, maxOutput: L?.maxOutput },
+	});
 }
 
 function buildModels(): unknown[] {
@@ -401,7 +381,8 @@ function buildModels(): unknown[] {
 			input: canImage ? (["text", "image"] as const) : (["text"] as const),
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 			contextWindow: window,
-			maxTokens: Math.min(maxOut, DEFAULT_MAX_OUTPUT),
+			// 目录就是官方输出上限（如 deepseek-v4.1-flash 128K）：不再钳到 64K，与 /cbc model 显示一致
+			maxTokens: maxOut,
 			// cbc 实测有 1h 提示缓存。不声明寿命，pi 的 cache warming 不参与（docs/models.md），
 			// 空闲久了第一条就是冷缓存。取保守端。
 			promptCache: { short: 300, long: 3600 },
@@ -1239,11 +1220,13 @@ function streamCodebuddy(
 				}
 			}
 
-			// 只有目录里没这档时才用 cbc 报的窗口兜底，兜到了就刷新目录
-			const learned = r.ctxWindow ?? r.window;
-			if (learned && !meta?.window) {
-				settings.window = { ...(settings.window ?? {}), [physical]: learned };
-				settings.maxOutput = { ...(settings.maxOutput ?? {}), [physical]: r.maxOutput ?? DEFAULT_MAX_OUTPUT };
+			// 只有目录里没这档时才用 cbc 报的窗口兜底；写到 learned，别和手工覆盖 window/maxOutput 混在一起
+			const learnedWin = r.ctxWindow ?? r.window;
+			if (learnedWin && !meta?.window) {
+				settings.learned = {
+					...settings.learned,
+					[physical]: { window: learnedWin, maxOutput: r.maxOutput ?? DEFAULT_MAX_OUTPUT },
+				};
 				saveSettings(settings);
 				register();
 			}
@@ -1468,7 +1451,7 @@ export default async function (pi: ExtensionAPI) {
 	pi.on("session_tree", async () => dropHeld("改分支"));
 
 	pi.registerCommand("cbc", {
-		description: "CodeBuddy CLI 模型：额度账本与设置（模型选择在 /model）",
+		description: "CodeBuddy CLI 模型：账本与设置（档位在 /cbc 换；/model 里只有一个 codebuddy/cbc 入口）",
 		args: "[model|credit|transport|session|account|login|logout|doctor]",
 		handler: async (args, ctx) => {
 			const parts = String(args ?? "").trim().split(/\s+/).filter(Boolean);
@@ -1503,11 +1486,11 @@ function writeReport(text: string): void {
 function modelLine(id: string): string {
 	const m = metaOf(id);
 	const cr = m?.credit != null ? `x${m.credit}` : "x?";
-	const win = m?.window ?? settings.window?.[id] ?? DEFAULT_WINDOW;
-	const out = m?.maxOutput ?? settings.maxOutput?.[id] ?? DEFAULT_MAX_OUTPUT;
+	const { window: win, maxOut: out, src } = effectiveBudget(id);
+	const budget = `${Math.round(win / 1000)}K/${Math.round(out / 1000)}K${src === "默认值" ? "(默认)" : ""}`;
 	const flags = `tool${m ? (m.toolCall ? "✓" : "✗") : "?"} img${m ? (m.images ? "✓" : "✗") : "?"}`;
 	const eff = m?.efforts?.length ? m.efforts.join("/") : "-";
-	return `${id}  ${cr}  ${Math.round(win / 1000)}K/${Math.round(out / 1000)}K  ${flags}  effort:${eff}`;
+	return `${id}  ${cr}  ${budget}  ${flags}  effort:${eff}`;
 }
 
 function sortedModelIds(): string[] {
@@ -1590,7 +1573,7 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 			timeout: `当前生效：单轮超时 ${settings.timeoutSec ?? 180}s`,
 			images: `当前生效：图片附带 ${settings.images === false ? "手工关闭" : "开启（并按目录 supportsImages 自动判定）"}`,
 			lean: `当前生效：注入剥离 ${settings.lean === false ? "关闭（保留 cbc 原行为）" : "开启"}`,
-			window: `当前生效：窗口覆盖 ${Object.keys(settings.window ?? {}).length} 条，无覆盖时用目录值`,
+			window: `当前生效：手工覆盖 ${Object.keys(settings.window ?? {}).length} 条，优先于目录值`,
 		};
 		return `这项已从设置面取消，默认值写好了。真要改就在 ${SETTINGS_FILE} 里加一行 ${hint[sub]}，下一轮起生效。\n${now[sub]}`;
 	}
