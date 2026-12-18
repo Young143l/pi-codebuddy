@@ -32,14 +32,14 @@ export CODEBUDDY_INTERNET_ENVIRONMENT=internal   # 中国版；不设时本包�
 ```
 
 ```
-/cbc                菜单：换模型 / 诊断与账号
+/cbc                菜单：Model / Account
 /model              选 codebuddy/cbc
 /cbc login          提示如何设置 CODEBUDDY_API_KEY（模型侧不跑浏览器 OAuth）
 ```
 
 | 命令 | 作用 |
 |---|---|
-| `/cbc` | 菜单：换模型 / 诊断与账号。诊断与账号下 5 项：余额、今日签到、账号、环境与自检、刷新模型目录 |
+| `/cbc` | 菜单（界面文案英文）：`Model` / `Account`；`Account` 下：`Balance`、`Daily check-in`、`Account`、`Doctor`、`Refresh model catalog` |
 | `/cbc model [id]` | 列可选模型（带倍率、窗口、是否支持工具与图片）/ 切换 |
 | `/cbc credit` | 显示网页账号剩余积分（与 `/cbc balance` 相同） |
 | `/cbc account` | API Key 配置状态、网页账号状态 |

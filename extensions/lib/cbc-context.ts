@@ -41,32 +41,32 @@ function callId(v: unknown): string {
 export function renderMessage(m: MessageLike, dropImages: boolean): string {
 	if (m.role === "user") {
 		const { text, images } = textOf(m.content as string | ContentBlock[]);
-		const note = images.length ? `\n[本轮附带 ${images.length} 张图片]` : "";
-		return `【用户】\n${text}${note}`;
+		const note = images.length ? `\n[${images.length} image(s) attached this turn]` : "";
+		return `[User]\n${text}${note}`;
 	}
 	if (m.role === "assistant") {
 		const blocks = (m.content ?? []) as ContentBlock[];
 		const out: string[] = [];
 		for (const b of blocks) {
-			if (b.type === "text" && (b as TextBlock).text) out.push(`【助手】\n${(b as TextBlock).text}`);
+			if (b.type === "text" && (b as TextBlock).text) out.push(`[Assistant]\n${(b as TextBlock).text}`);
 			else if (b.type === "toolCall") {
 				const t = b as ToolCallBlock;
 				const err = t.argumentsError !== undefined ? ` [argumentsError: ${String(t.argumentsError)}]` : "";
-				out.push(`【助手发起工具调用】${String(t.name ?? "?")}${callId(t.id)} ${JSON.stringify(t.arguments ?? {})}${err}`);
+				out.push(`[Assistant tool call] ${String(t.name ?? "?")}${callId(t.id)} ${JSON.stringify(t.arguments ?? {})}${err}`);
 			}
 		}
 		return out.join("\n");
 	}
 	if (m.role === "toolResult") {
 		const { text, images } = textOf(m.content as string | ContentBlock[]);
-		const head = `【工具 ${String(m.toolName ?? "?")}${callId(m.toolCallId)} 的返回${m.isError ? "（失败）" : ""}】`;
-		const note = images.length && dropImages ? `\n[图片未重复附带，需要时重新调用对应工具]` : "";
+		const head = `[Tool ${String(m.toolName ?? "?")}${callId(m.toolCallId)} result${m.isError ? " (error)" : ""}]`;
+		const note = images.length && dropImages ? `\n[Images not re-attached; call the tool again if needed]` : "";
 		return `${head}\n${text}${note}`;
 	}
 	return "";
 }
 
-export const DEFAULT_CURRENT_TEXT = "（本轮没有新的用户消息：按 pi 的规则继续，该调工具就发 tool_use，该收尾就给出回答。）";
+export const DEFAULT_CURRENT_TEXT = "(No new user message this turn: continue per pi rules; emit tool_use if a tool is needed, otherwise answer.)";
 
 export function buildPrompt(messages: MessageLike[]): { text: string; images: ImageBlock[] } {
 	let lastUser = -1;
@@ -102,7 +102,7 @@ export function buildPrompt(messages: MessageLike[]): { text: string; images: Im
 	if (lastUser === messages.length - 1) {
 		currentText = textOf(messages[lastUser]!.content as string | ContentBlock[]).text;
 	}
-	const attach = capped.length ? `\n[消息附件里带了 ${capped.length} 张图片${dropped > 0 ? `，另有 ${dropped} 张未重复附带` : ""}]` : "";
+	const attach = capped.length ? `\n[${capped.length} image(s) attached to this message${dropped > 0 ? `; ${dropped} more not duplicated` : ""}]` : "";
 	const head = history.length ? `<pi_transcript>\n${history.join("\n\n")}\n</pi_transcript>\n\n` : "";
 	return { text: `${head}<pi_current>\n${currentText}${attach}\n</pi_current>`, images: capped };
 }
@@ -118,18 +118,18 @@ export function renderChunk(msgs: MessageLike[]): { text: string; images: ImageB
 		}
 		const { text, images: im } = textOf(m.content as string | ContentBlock[]);
 		if (m.role === "toolResult") {
-			parts.push(`【工具 ${String(m.toolName ?? "?")}${callId(m.toolCallId)} 的返回${m.isError ? "（失败）" : ""}】\n${text}`);
+			parts.push(`[Tool ${String(m.toolName ?? "?")}${callId(m.toolCallId)} result${m.isError ? " (error)" : ""}]\n${text}`);
 			allImages.push(...im);
 		} else if (m.role === "user") {
-			parts.push(`【用户】\n${text}`);
+			parts.push(`[User]\n${text}`);
 			allImages.push(...im);
 		}
 	}
 	const images = allImages.slice(0, 4);
 	const dropped = allImages.length - images.length;
-	let body = parts.join("\n\n") || "（继续本轮）";
-	if (dropped > 0) body += `\n[另有 ${dropped} 张图片未重复附带]`;
-	return { text: `<pi_host>\n${body}\n</pi_host>\n按 pi 的规则继续：需要就发 tool_use，否则给出回答。`, images };
+	let body = parts.join("\n\n") || "(continue this turn)";
+	if (dropped > 0) body += `\n[${dropped} more image(s) not duplicated]`;
+	return { text: `<pi_host>\n${body}\n</pi_host>\nContinue per pi rules: emit tool_use if needed, otherwise answer.`, images };
 }
 
 /** pi 的 schema 是 TypeBox 对象；MCP/CLI 要 object 形，顶层组合器与联合 null 会拒 */

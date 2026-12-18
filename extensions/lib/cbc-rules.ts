@@ -55,18 +55,18 @@ const positive = (v: unknown): v is number => typeof v === "number" && Number.is
 export function resolveBudget(input: BudgetInputs = {}): { window: number; maxOut: number; src: string } {
 	const pick = (field: "window" | "maxOutput"): { v?: number; src: string } => {
 		const manual = input.manual?.[field];
-		if (positive(manual)) return { v: manual, src: "手工覆盖" };
+		if (positive(manual)) return { v: manual, src: "manual" };
 		const catalog = input.catalog?.[field];
-		if (positive(catalog)) return { v: catalog, src: "目录" };
+		if (positive(catalog)) return { v: catalog, src: "catalog" };
 		const learned = input.learned?.[field];
-		if (positive(learned)) return { v: learned, src: "学到的值" };
-		return { v: undefined, src: "默认值" };
+		if (positive(learned)) return { v: learned, src: "learned" };
+		return { v: undefined, src: "default" };
 	};
 	const win = pick("window");
 	const out = pick("maxOutput");
 	return {
 		window: win.v ?? DEFAULT_WINDOW,
 		maxOut: out.v ?? DEFAULT_MAX_OUTPUT,
-		src: win.src === out.src ? win.src : `窗口 ${win.src} / 输出 ${out.src}`,
+		src: win.src === out.src ? win.src : `window ${win.src} / output ${out.src}`,
 	};
 }

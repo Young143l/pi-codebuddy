@@ -24,7 +24,7 @@ test("buildPrompt：最后一条用户消息只在 <pi_current> 出现一次", (
 	]);
 	const hits = body.text.split("最后这一问唯一标记 XYZ").length - 1;
 	assert.equal(hits, 1, `应只出现 1 次，实际 ${hits} 次:\n${body.text}`);
-	assert.match(body.text, /<pi_transcript>[\s\S]*【用户】\n第一问[\s\S]*<\/pi_transcript>/);
+	assert.match(body.text, /<pi_transcript>[\s\S]*\[User\]\n第一问[\s\S]*<\/pi_transcript>/);
 	assert.match(body.text, /<pi_current>\n最后这一问唯一标记 XYZ\n<\/pi_current>/);
 	assert.doesNotMatch(body.text.split("<pi_current>")[0]!, /最后这一问唯一标记 XYZ/);
 });
@@ -33,7 +33,7 @@ test("buildPrompt：当前轮图片最多 4 张并标注丢弃", () => {
 	const body = buildPrompt([user("看图", 6)]);
 	assert.equal(body.images.length, 4);
 	assert.deepEqual(body.images.map(i => i.data), ["img0", "img1", "img2", "img3"]);
-	assert.match(body.text, /带了 4 张图片，另有 2 张未重复附带/);
+	assert.match(body.text, /\[4 image\(s\) attached to this message; 2 more not duplicated\]/);
 });
 
 test("buildPrompt：最后一条是工具结果时保留用户消息与工具结果，不重复", () => {
@@ -47,10 +47,10 @@ test("buildPrompt：最后一条是工具结果时保留用户消息与工具结
 			content: [{ type: "text", text: "file body" }],
 		},
 	]);
-	assert.match(body.text, /【用户】\n请读文件/);
-	assert.match(body.text, /【助手发起工具调用】read #call_1 \{"path":"a.ts"\}/);
-	assert.match(body.text, /【工具 read #call_1 的返回】\nfile body/);
-	assert.match(body.text, /<pi_current>\n（本轮没有新的用户消息/);
+	assert.match(body.text, /\[User\]\n请读文件/);
+	assert.match(body.text, /\[Assistant tool call\] read #call_1 \{"path":"a.ts"\}/);
+	assert.match(body.text, /\[Tool read #call_1 result\]\nfile body/);
+	assert.match(body.text, /<pi_current>\n\(No new user message/);
 });
 
 test("renderMessage：toolCall 与 toolResult 带 id，argumentsError 可见", () => {
@@ -61,12 +61,12 @@ test("renderMessage：toolCall 与 toolResult 带 id，argumentsError 可见", (
 		},
 		true,
 	);
-	assert.match(call, /【助手发起工具调用】bash #call_9 \{"cmd":"ls"\} \[argumentsError: unexpected end\]/);
+	assert.match(call, /\[Assistant tool call\] bash #call_9 \{"cmd":"ls"\} \[argumentsError: unexpected end\]/);
 	const res = renderMessage(
 		{ role: "toolResult", toolName: "bash", toolCallId: "call_9", isError: true, content: [{ type: "text", text: "boom" }] },
 		true,
 	);
-	assert.match(res, /【工具 bash #call_9 的返回（失败）】\nboom/);
+	assert.match(res, /\[Tool bash #call_9 result \(error\)\]\nboom/);
 });
 
 test("renderChunk：跳过 assistant，工具结果带 id，图片同限 4 张", () => {
@@ -83,8 +83,8 @@ test("renderChunk：跳过 assistant，工具结果带 id，图片同限 4 张",
 		},
 	]);
 	assert.equal(chunk.images.length, 4);
-	assert.match(chunk.text, /【工具 read #call_2 的返回】\n结果正文/);
-	assert.match(chunk.text, /另有 2 张图片未重复附带/);
+	assert.match(chunk.text, /\[Tool read #call_2 result\]\n结果正文/);
+	assert.match(chunk.text, /\[2 more image\(s\) not duplicated\]/);
 	assert.doesNotMatch(chunk.text, /已调用/);
 });
 

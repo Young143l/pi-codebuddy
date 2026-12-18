@@ -85,14 +85,14 @@ test("parseCredit：数字与 \"x0.29 credits\" 字符串都认", () => {
 
 test("resolveBudget：默认值", () => {
 	const r = resolveBudget();
-	assert.deepEqual(r, { window: DEFAULT_WINDOW, maxOut: DEFAULT_MAX_OUTPUT, src: "默认值" });
+	assert.deepEqual(r, { window: DEFAULT_WINDOW, maxOut: DEFAULT_MAX_OUTPUT, src: "default" });
 });
 
 test("resolveBudget：只有目录时取目录值", () => {
 	const r = resolveBudget({ catalog: { window: 1000000, maxOutput: 128000 } });
 	assert.equal(r.window, 1000000);
 	assert.equal(r.maxOut, 128000);
-	assert.equal(r.src, "目录");
+	assert.equal(r.src, "catalog");
 });
 
 test("resolveBudget：手工覆盖优先于目录（窗口单独覆盖、输出仍取目录）", () => {
@@ -102,7 +102,7 @@ test("resolveBudget：手工覆盖优先于目录（窗口单独覆盖、输出�
 	});
 	assert.equal(r.window, 400000);
 	assert.equal(r.maxOut, 128000);
-	assert.equal(r.src, "窗口 手工覆盖 / 输出 目录");
+	assert.equal(r.src, "window manual / output catalog");
 });
 
 test("resolveBudget：手工覆盖两项都写时全胜", () => {
@@ -113,21 +113,21 @@ test("resolveBudget：手工覆盖两项都写时全胜", () => {
 	});
 	assert.equal(r.window, 400000);
 	assert.equal(r.maxOut, 32000);
-	assert.equal(r.src, "手工覆盖");
+	assert.equal(r.src, "manual");
 });
 
 test("resolveBudget：目录缺输出上限时回落到默认 64000", () => {
 	const r = resolveBudget({ catalog: { window: 1000000 } });
 	assert.equal(r.window, 1000000);
 	assert.equal(r.maxOut, DEFAULT_MAX_OUTPUT);
-	assert.equal(r.src, "窗口 目录 / 输出 默认值");
+	assert.equal(r.src, "window catalog / output default");
 });
 
 test("resolveBudget：学到的值只做目录之后的兜底", () => {
 	const onlyLearned = resolveBudget({ learned: { window: 200000, maxOutput: 48000 } });
 	assert.equal(onlyLearned.window, 200000);
 	assert.equal(onlyLearned.maxOut, 48000);
-	assert.equal(onlyLearned.src, "学到的值");
+	assert.equal(onlyLearned.src, "learned");
 
 	const mixed = resolveBudget({
 		catalog: { window: 1000000 },
@@ -144,5 +144,5 @@ test("resolveBudget：非正数/非法手工覆盖忽略", () => {
 	});
 	assert.equal(r.window, 1000000);
 	assert.equal(r.maxOut, 128000);
-	assert.equal(r.src, "目录");
+	assert.equal(r.src, "catalog");
 });

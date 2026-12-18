@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.8.3 - 2026-12-18
+
+修“返回”层级，界面文案整体改英文。
+
+- `/cbc` 主菜单改为 `Model` / `Account`；`Account` 子菜单改为内层循环并加 `↩ Back`：页面内返回回到子菜单，子菜单返回或 Esc 回到主菜单（此前页内返回直接回主菜单）。
+- 菜单、通知、`/cbc` 子命令（model / credit / balance / checkin / account / login / logout / doctor）、状态栏、报错与重建原因（账本 `rebuild` 字段）、网页账号/签到模块的提示与错误全部改英文；`Account` 页的登录/登出动作行写成 `→ Sign in web account` / `→ Sign out web account`。
+- 模型侧上下文渲染与运行时契约改英文：`[User]` / `[Assistant]` / `[Assistant tool call]` / `[Tool … result]` 标记、图片附注、默认当前轮提示与 `RUNTIME_NOTES`；缺省系统提示词改为 `You are a coding assistant.`。`RUNTIME_NOTES` 参与指纹，升级后首次请求会重建一次（预期）。
+- `resolveBudget` 来源名改英文（`manual` / `catalog` / `learned` / `default`）。
+- 上游识别用的正则（`looksLikeAuthFail`、签到响应中文匹配）保持不变。
+- 三组单测断言同步更新。
+
 ## 2.8.2 - 2026-12-18
 
 精简余额与账号显示，只保留剩余积分。

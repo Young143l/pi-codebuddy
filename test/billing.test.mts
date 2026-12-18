@@ -115,27 +115,27 @@ test("parseCheckinResponse：成功/已签/企业不支持/活动关闭/401/404"
 	const ok = parseCheckinResponse(200, { code: 0, data: { reward_credit: 5 } });
 	assert.equal(ok.ok, true);
 	assert.equal(ok.reward, 5);
-	assert.match(ok.message, /签到成功 \+5 积分/);
+	assert.match(ok.message, /Checked in \+5 credits/);
 
 	const already = parseCheckinResponse(400, { code: 10001, msg: "今日已签到" });
 	assert.equal(already.ok, true);
 	assert.equal(already.already, true);
-	assert.equal(already.message, "今日已签到");
+	assert.equal(already.message, "Already checked in today");
 
 	const unsupported = parseCheckinResponse(400, { code: 10002, msg: "企业账号不支持签到" });
 	assert.equal(unsupported.ok, false);
 	assert.equal(unsupported.unsupported, true);
-	assert.equal(unsupported.message, "企业账号不支持签到");
+	assert.equal(unsupported.message, "Enterprise accounts do not support check-in");
 
 	const inactive = parseCheckinResponse(400, { code: 10003, msg: "签到活动未开启" });
 	assert.equal(inactive.ok, false);
-	assert.match(inactive.message, /签到活动暂不可用/);
+	assert.match(inactive.message, /Check-in is currently unavailable/);
 
 	const expired = parseCheckinResponse(401, { msg: "unauthorized" });
 	assert.equal(expired.ok, false);
-	assert.match(expired.message, /登录已失效/);
+	assert.match(expired.message, /session expired/);
 
-	assert.match(parseCheckinResponse(404, null).message, /签到接口不可用/);
+	assert.match(parseCheckinResponse(404, null).message, /Check-in endpoint is unavailable/);
 });
 
 test("needsRefresh：过期前 2 分钟才刷新", () => {
@@ -164,7 +164,7 @@ test("ensureFreshAuth：不需要刷新时不发请求；401 刷新失败只报�
 		new Response(JSON.stringify({ error: "invalid_token", data: { msg: "登录态已失效" } }), { status: 401 })) as unknown as typeof fetch;
 	await assert.rejects(
 		() => ensureFreshAuth({ ...auth, expiresAt: Date.now() - 1000 }, { fetchImpl: badFetch }),
-		/网页账号刷新失败.*重新 \/cbc balance login/,
+		/Web account refresh failed.*run \/cbc balance login again/,
 	);
 });
 
@@ -192,7 +192,7 @@ test("billingHeaders：带 Bearer、host 与可选企业头", () => {
 	assert.equal(h["x-user-id"], "u1");
 	assert.equal(h["x-enterprise-id"], "ent1");
 	assert.equal(h["x-tenant-id"], "ent1");
-	assert.throws(() => billingHeaders({ ...auth, accessToken: "" }, "https://www.workbuddy.cn"), /令牌为空/);
+	assert.throws(() => billingHeaders({ ...auth, accessToken: "" }, "https://www.workbuddy.cn"), /Web account token is empty/);
 });
 
 test("mergeSegments 与格式化", () => {
@@ -206,7 +206,7 @@ test("mergeSegments 与格式化", () => {
 	assert.equal(merged[1]!.remaining, 3);
 	assert.equal(merged[1]!.total, 5);
 	assert.equal(formatCredits(12.345), "12.35");
-	assert.equal(formatCredits(null), "未知");
+	assert.equal(formatCredits(null), "unknown");
 	assert.match(formatExpiry(Date.now()), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
-	assert.equal(formatExpiry(null), "未知");
+	assert.equal(formatExpiry(null), "unknown");
 });

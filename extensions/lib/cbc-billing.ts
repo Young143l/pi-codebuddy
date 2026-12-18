@@ -213,7 +213,7 @@ export function extractAccounts(payload: unknown): Record<string, unknown>[] {
 	return (candidates.find(Array.isArray) as Record<string, unknown>[] | undefined) ?? [];
 }
 
-export function extractCreditSegments(accounts: Record<string, unknown>[], source = "积分"): CreditSegment[] {
+export function extractCreditSegments(accounts: Record<string, unknown>[], source = "Credits"): CreditSegment[] {
 	const out: CreditSegment[] = [];
 	for (const account of accounts) {
 		const details = Array.isArray(account?.SlicePeriodUsageDetails) && account.SlicePeriodUsageDetails.length
@@ -239,7 +239,7 @@ export function mergeSegments(segments: CreditSegment[]): CreditSegment[] {
 	const merged = new Map<string, CreditSegment>();
 	for (const seg of segments) {
 		if (!seg || Number(seg.remaining) <= 0) continue;
-		const key = `${seg.packageCode || seg.source || "积分"}|${seg.expiresAt ?? "unknown"}`;
+		const key = `${seg.packageCode || seg.source || "Credits"}|${seg.expiresAt ?? "unknown"}`;
 		const prev = merged.get(key);
 		if (prev) {
 			prev.remaining += Number(seg.remaining) || 0;
@@ -249,7 +249,7 @@ export function mergeSegments(segments: CreditSegment[]): CreditSegment[] {
 				remaining: Number(seg.remaining) || 0,
 				total: Number(seg.total || seg.remaining) || 0,
 				expiresAt: seg.expiresAt ?? null,
-				source: String(seg.source || "积分"),
+				source: String(seg.source || "Credits"),
 				packageCode: String(seg.packageCode || ""),
 			});
 		}
@@ -309,7 +309,7 @@ export function parseEnterpriseUsage(payload: unknown): {
 		unlimited: false,
 		credits,
 		total: Number(limitNum.toFixed(2)),
-		segments: [{ remaining: credits, total: limitNum, expiresAt: reset, source: "企业配额", packageCode: "" }],
+		segments: [{ remaining: credits, total: limitNum, expiresAt: reset, source: "Enterprise quota", packageCode: "" }],
 	};
 }
 
@@ -351,12 +351,12 @@ export function parseCheckinResponse(status: number, payload: unknown): CheckinR
 	const rewardNum = rewardRaw !== undefined && rewardRaw !== null && rewardRaw !== "" ? Number(rewardRaw) : NaN;
 	const reward = Number.isFinite(rewardNum) && rewardNum >= 0 ? rewardNum : null;
 	let outMessage: string;
-	if (ok) outMessage = already ? "今日已签到" : `签到成功${reward !== null && reward > 0 ? ` +${reward} 积分` : ""}`;
-	else if (status === 404) outMessage = "当前账号签到接口不可用";
-	else if (status === 401 || status === 403) outMessage = "网页账号登录已失效，重新 /cbc balance login";
-	else if (unsupported) outMessage = "企业账号不支持签到";
-	else if (inactive) outMessage = "签到活动暂不可用";
-	else outMessage = `签到失败（HTTP ${status}${code !== null ? `，业务码 ${code}` : ""}）`;
+	if (ok) outMessage = already ? "Already checked in today" : `Checked in${reward !== null && reward > 0 ? ` +${reward} credits` : ""}`;
+	else if (status === 404) outMessage = "Check-in endpoint is unavailable for this account";
+	else if (status === 401 || status === 403) outMessage = "Web account session expired; run /cbc balance login again";
+	else if (unsupported) outMessage = "Enterprise accounts do not support check-in";
+	else if (inactive) outMessage = "Check-in is currently unavailable";
+	else outMessage = `Check-in failed (HTTP ${status}${code !== null ? `, code ${code}` : ""})`;
 	return { ok, already, unsupported, reward: ok && !already ? reward : null, code, message: outMessage };
 }
 
@@ -437,19 +437,19 @@ function timeoutSignal(timeoutMs: number, external?: AbortSignal): AbortSignal {
 
 async function readJsonResponse(response: Response, action: string): Promise<any> {
 	const raw = await response.text();
-	if (!raw.trim()) throw Error(`${action}返回空响应（HTTP ${response.status}）`);
+	if (!raw.trim()) throw Error(`${action} returned an empty response (HTTP ${response.status})`);
 	let payload: any;
 	try {
 		payload = JSON.parse(raw);
 	} catch {
-		throw Error(`${action}返回了无法解析的数据`);
+		throw Error(`${action} returned unparseable data`);
 	}
 	if (!response.ok) {
 		const msg = String(payload?.error_description ?? payload?.data?.msg ?? payload?.message ?? payload?.msg ?? "").slice(0, 120);
-		throw Error(`${action} HTTP ${response.status}${msg ? `：${msg}` : ""}`);
+		throw Error(`${action} HTTP ${response.status}${msg ? `: ${msg}` : ""}`);
 	}
 	if (payload?.code !== undefined && payload?.code !== null && payload?.code !== 0) {
-		throw Error(`${action}失败（${payload?.msg ?? payload?.message ?? `code=${payload.code}`}）`);
+		throw Error(`${action} failed (${payload?.msg ?? payload?.message ?? `code=${payload.code}`})`);
 	}
 	return payload;
 }
@@ -469,7 +469,7 @@ function enterpriseHeaders(auth: Partial<WebAuth>): Record<string, string> {
 }
 
 export function billingHeaders(auth: WebAuth, host: string, enterpriseId?: string): Record<string, string> {
-	if (!auth?.accessToken) throw Error("网页账号登录令牌为空");
+	if (!auth?.accessToken) throw Error("Web account token is empty");
 	const headers: Record<string, string> = {
 		accept: "application/json, text/plain, */*",
 		"content-type": "application/json",
@@ -507,21 +507,21 @@ async function postBilling<T>(
 	const raw = await response.text();
 	if (response.status === 404) return { status: 404, payload: null };
 	if (response.status === 401 || response.status === 403) {
-		throw Error(`${action}失败：网页账号登录已失效（HTTP ${response.status}），重新 /cbc balance login`);
+		throw Error(`${action} failed: web account session expired (HTTP ${response.status}); run /cbc balance login again`);
 	}
-	if (!raw.trim()) throw Error(`${action}返回空响应（HTTP ${response.status}）`);
+	if (!raw.trim()) throw Error(`${action} returned an empty response (HTTP ${response.status})`);
 	let payload: any;
 	try {
 		payload = JSON.parse(raw);
 	} catch {
-		throw Error(`${action}返回了无法解析的数据`);
+		throw Error(`${action} returned unparseable data`);
 	}
 	if (!response.ok) {
 		const msg = String(payload?.message ?? payload?.msg ?? payload?.data?.msg ?? "").slice(0, 120);
-		throw Error(`${action} HTTP ${response.status}${msg ? `：${msg}` : ""}`);
+		throw Error(`${action} HTTP ${response.status}${msg ? `: ${msg}` : ""}`);
 	}
 	if (payload?.code !== undefined && payload?.code !== null && payload?.code !== 0) {
-		throw Error(`${action}失败（${payload?.msg ?? payload?.message ?? `code=${payload.code}`}）`);
+		throw Error(`${action} failed (${payload?.msg ?? payload?.message ?? `code=${payload.code}`})`);
 	}
 	return { status: response.status, payload: payload as T };
 }
@@ -534,7 +534,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 		}, ms);
 		const onAbort = () => {
 			clearTimeout(timer);
-			reject(Error("已取消"));
+			reject(Error("cancelled"));
 		};
 		if (signal?.aborted) return onAbort();
 		signal?.addEventListener("abort", onAbort, { once: true });
@@ -570,8 +570,8 @@ async function pluginRequest(
 			signal: timeoutSignal(opts.timeoutMs ?? 15_000, opts.signal),
 		});
 	} catch (e) {
-		if (opts.signal?.aborted) throw Error(`${action}已取消`);
-		throw Error(`${action}无法连接（${e instanceof Error ? e.message.slice(0, 80) : "网络错误"}）`);
+		if (opts.signal?.aborted) throw Error(`${action} cancelled`);
+		throw Error(`${action} cannot connect (${e instanceof Error ? e.message.slice(0, 80) : "network error"})`);
 	}
 	const payload = await readJsonResponse(response, action);
 	return payload?.data;
@@ -590,10 +590,10 @@ export async function loginWorkBuddy(opts: LoginOpts = {}): Promise<WebAuth> {
 	const stateData = (await pluginRequest(
 		"/auth/state?platform=CLI",
 		{ method: "POST", headers: NO_ACCOUNT_HEADERS, body: "{}" },
-		"创建网页登录会话",
+		"Create web login session",
 		opts,
 	)) as { state?: string; authUrl?: string } | undefined;
-	if (!stateData?.state || !stateData?.authUrl) throw Error("网页登录接口没有返回登录地址");
+	if (!stateData?.state || !stateData?.authUrl) throw Error("Web login endpoint returned no auth URL");
 	let opened = false;
 	if (opts.openBrowser !== false) {
 		openBrowserUrl(stateData.authUrl);
@@ -611,7 +611,7 @@ export async function loginWorkBuddy(opts: LoginOpts = {}): Promise<WebAuth> {
 			const data = (await pluginRequest(
 				`/auth/token?state=${state}`,
 				{ headers: NO_ACCOUNT_HEADERS },
-				"等待网页登录",
+				"Waiting for web sign-in",
 				{ ...opts, timeoutMs: 12_000 },
 			)) as Record<string, unknown> | undefined;
 			if (data && typeof data === "object" && data.accessToken) {
@@ -623,10 +623,10 @@ export async function loginWorkBuddy(opts: LoginOpts = {}): Promise<WebAuth> {
 			if (/401|403|HTTP 4\d\d/.test(msg)) throw e;
 		}
 	}
-	if (!tokenData) throw Error("等待网页登录超时，重新 /cbc balance login");
+	if (!tokenData) throw Error("Timed out waiting for web sign-in; run /cbc balance login again");
 	const auth = calcExpires(tokenData);
 	if (typeof auth.accessToken !== "string" || !auth.accessToken || typeof auth.refreshToken !== "string" || !auth.refreshToken) {
-		throw Error("网页登录接口没有返回完整令牌");
+		throw Error("Web login endpoint returned incomplete tokens");
 	}
 	let account: unknown;
 	const accountDeadline = Date.now() + (opts.accountTimeoutMs ?? 60_000);
@@ -641,7 +641,7 @@ export async function loginWorkBuddy(opts: LoginOpts = {}): Promise<WebAuth> {
 						...NO_ID_HEADERS,
 					},
 				},
-				"获取网页账号",
+				"Fetch web account",
 				{ ...opts, timeoutMs: 12_000 },
 			);
 			if (data && typeof data === "object") {
@@ -660,7 +660,7 @@ export async function loginWorkBuddy(opts: LoginOpts = {}): Promise<WebAuth> {
 }
 
 export async function refreshAuth(auth: WebAuth, opts: BillingOpts = {}): Promise<WebAuth> {
-	if (!auth?.refreshToken) throw Error("网页账号缺少刷新令牌，重新 /cbc balance login");
+	if (!auth?.refreshToken) throw Error("Web account is missing a refresh token; run /cbc balance login again");
 	const fresh = (await pluginRequest(
 		"/auth/token/refresh",
 		{
@@ -672,11 +672,11 @@ export async function refreshAuth(auth: WebAuth, opts: BillingOpts = {}): Promis
 			},
 			body: "{}",
 		},
-		"刷新网页登录令牌",
+		"Refresh web token",
 		opts,
 	)) as Partial<WebAuth> | undefined;
 	if (!fresh || typeof fresh.accessToken !== "string" || !fresh.accessToken) {
-		throw Error("刷新接口没有返回访问令牌，重新 /cbc balance login");
+		throw Error("Refresh endpoint returned no access token; run /cbc balance login again");
 	}
 	const merged = calcExpires(
 		{
@@ -696,7 +696,7 @@ export async function ensureFreshAuth(auth: WebAuth, opts: BillingOpts = {}): Pr
 		return await refreshAuth(auth, opts);
 	} catch (e) {
 		const msg = e instanceof Error ? e.message : String(e);
-		throw Error(`网页账号刷新失败：${msg}，重新 /cbc balance login`);
+		throw Error(`Web account refresh failed: ${msg}; run /cbc balance login again`);
 	}
 }
 
@@ -713,7 +713,7 @@ async function queryTodayUsage(auth: WebAuth, opts: BillingOpts = {}): Promise<{
 			pageNum: 1,
 			pageSize: 100,
 		},
-		"今日用量接口",
+		"Today's usage",
 		opts,
 	);
 	return parseTodayUsage(payload);
@@ -735,16 +735,16 @@ export async function queryBalance(auth: WebAuth, opts: BillingOpts = {}): Promi
 	try {
 		if (enterprise) {
 			const enterpriseId = auth.enterpriseId || "";
-			if (!enterpriseId) throw Error("企业账号缺少 enterpriseId");
+			if (!enterpriseId) throw Error("Enterprise account is missing enterpriseId");
 			const { payload } = await postBilling<Record<string, unknown>>(
 				auth,
 				"/v2/billing/meter/get-enterprise-user-usage",
 				{},
-				"企业积分接口",
+				"Enterprise credits",
 				{ ...opts, enterpriseId },
 			);
 			const parsed = parseEnterpriseUsage(payload);
-			if (!parsed) throw Error("企业积分接口返回数据无法解析");
+			if (!parsed) throw Error("Enterprise credits response could not be parsed");
 			result.unlimited = parsed.unlimited;
 			result.credits = parsed.credits;
 			result.total = parsed.total;
@@ -755,7 +755,7 @@ export async function queryBalance(auth: WebAuth, opts: BillingOpts = {}): Promi
 				auth,
 				"/v2/billing/meter/get-user-resource",
 				buildCreditResourceBody(new Date(opts.now ?? Date.now())),
-				"积分接口",
+				"Credits",
 				opts,
 			);
 			const parsed = parsePersonalCredits(payload);
@@ -802,12 +802,12 @@ export async function manualCheckin(auth: WebAuth, opts: BillingOpts = {}): Prom
 }
 
 export function formatCredits(v: number | null | undefined): string {
-	if (v === null || v === undefined || !Number.isFinite(v)) return "未知";
+	if (v === null || v === undefined || !Number.isFinite(v)) return "unknown";
 	return String(Number(v.toFixed(2)));
 }
 
 export function formatExpiry(ts: number | null | undefined): string {
-	if (!ts || !Number.isFinite(ts)) return "未知";
+	if (!ts || !Number.isFinite(ts)) return "unknown";
 	const d = new Date(ts);
 	return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
