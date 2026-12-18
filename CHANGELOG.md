@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.7.0 - 2026-12-18
+
+移除 CLI 单次通道与回退，只保留 SDK 常驻会话；精简 `/cbc` 入口与提示词渲染。
+
+- 删除 `runTurn`、`userLine`、`mapStop`、`/cbc transport`、`settings.transport` 以及 SDK 加载失败/单轮超时的 CLI 回退；SDK 加载失败或超时直接报错并 `dropHeld`（账本 `transport` 固定记 `sdk`）。
+- 删除 `/cbc session`、诊断菜单的“最近 8 轮”和“常驻会话状态”、doctor 的“常驻会话”行；精简 `account`、`credit`、`model`、旧子命令、登录通知和菜单项的说明性文案。
+- 提示词与渲染抽到 `extensions/lib/cbc-context.ts`：最后一条用户消息不再在 `<pi_transcript>` 与 `<pi_current>` 重复出现；工具调用/结果带上调用 id 并渲染 `argumentsError`；运行时契约补一句“历史工具调用只是记录，不要重新执行”。
+- 增量轮 `renderChunk` 图片同样最多 4 张并标注丢弃张数；`sanitizeSchema` 去掉顶层 `oneOf/allOf/anyOf` 与联合类型中的 `null`。
+- 常驻会话 `onDeny` 写入当前轮 `calls.jsonl`（原先固定在建档轮目录）；增量轮不再重复写 `tools.json` / `mcp.json`。
+- 新增 `test/context.test.mts`；`npm test` 依次跑 rules、context 单测与 smoke。
+
 ## 2.6.6 - 2026-12-17
 
 修输出上限与手工覆盖通道，补上仓内单测。
