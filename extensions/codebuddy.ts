@@ -12,7 +12,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, appendFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, appendFileSync, rmSync, statSync, writeFileSync, chmodSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -34,9 +34,10 @@ import {
 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { createTranslator, type TurnStats } from "./lib/cbc-translate.ts";
-import { accountInfo, bundledCli, closeSdk, createSdkSession, loadSdk, sdkLoadedPath, sdkLogin, sdkLogout, sdkRawModels, sdkSendTurn, setShimArgs, type SdkHandle } from "./lib/cbc-sdk.ts";
+import { bundledCli, closeSdk, createSdkSession, loadSdk, sdkLoadedPath, sdkRawModels, sdkSendTurn, setShimArgs, type SdkHandle } from "./lib/cbc-sdk.ts";
 import { DEFAULT_MAX_OUTPUT, looksLikeAuthFail, parseCredit, resolveBudget } from "./lib/cbc-rules.ts";
 import { buildPrompt, renderChunk, sanitizeSchema, textOf, type MessageLike } from "./lib/cbc-context.ts";
+import { ensureFreshAuth, formatCredits, formatExpiry, loginWorkBuddy, manualCheckin, queryBalance, type BalanceResult, type WebAuth } from "./lib/cbc-billing.ts";
 
 const PROVIDER = "codebuddy";
 const API = "codebuddy-cli";
@@ -46,6 +47,7 @@ const HOME = join(homedir(), ".cache", "pi-cbc");
 const RUNS = join(HOME, "runs");
 const SETTINGS_FILE = join(HOME, "settings.json");
 const LEDGER = join(HOME, "usage.jsonl");
+const WEB_AUTH_FILE = join(HOME, "web-auth.json");
 const SELF_DIR = safeSelfDir();
 
 const DEFAULT_MODEL = "deepseek-v4.1-flash";
@@ -56,44 +58,83 @@ export { looksLikeAuthFail };
 
 let authBroken = "";
 
-/**
- * 登录态只靠确证，不靠目录痕迹：实测 `accountInfo()` 只要几秒，而
- * `~/.codebuddy/sessions/` 在登出后不会清空——拿它判定曾把用户锁死
- * （登出后仍判“已登录”，登录入口就被藏）。现在只有确证结果会说“未登录”。
- */
-let confirmed: { in: boolean; user: string; at: number } | null = null;
-let confirming: Promise<Record<string, unknown> | null> | null = null;
-
-function accountNameOf(info: Record<string, unknown> | null | undefined): string {
-	if (!info) return "";
-	const v = (info.userName ?? info.userNickname ?? info.nickname ?? info.email ?? "") as unknown;
-	return String(v ?? "");
+/** 模型侧只认环境变量里的 API Key；不读/不存凭证文件 */
+function apiKeyConfigured(): boolean {
+	const v = process.env.CODEBUDDY_API_KEY;
+	return typeof v === "string" && v.trim().length > 0;
 }
 
-/**
- * 确证并缓存登录态。同时只跑一个，60s 内不重复；force 用于登录/登出前刷新。
- * 返回确证用的原始账号信息（命中缓存或未登录时为 null）。
- */
-async function confirmAuth(force = false): Promise<Record<string, unknown> | null> {
-	if (!force && confirmed && Date.now() - confirmed.at < 60000) return null;
-	if (confirming) return confirming;
-	confirming = (async () => {
-		try {
-			const info = await accountInfo(homedir(), settings.sdkPath);
-			const inNow = !!info && Object.keys(info).length > 0;
-			confirmed = { in: inNow, user: accountNameOf(info), at: Date.now() };
-			return info ?? null;
-		} finally {
-			confirming = null;
-		}
-	})();
-	return confirming;
+function keyLabel(): string {
+	return apiKeyConfigured() ? "API Key 已配置" : "API Key 未配置";
 }
 
-function authLabel(): string {
-	if (confirmed) return confirmed.in ? `已登录${confirmed.user ? `：${confirmed.user}` : ""}` : "未登录";
-	return confirming ? "确证中…" : "登录态未知";
+// ---------------------------------------------------------------- 网页账号（独立登录，查余额/签到）
+
+function loadWebAuth(): WebAuth | null {
+	try {
+		const raw = JSON.parse(readFileSync(WEB_AUTH_FILE, "utf8")) as Partial<WebAuth>;
+		if (typeof raw?.accessToken !== "string" || !raw.accessToken) return null;
+		if (typeof raw?.refreshToken !== "string" || !raw.refreshToken) return null;
+		return raw as WebAuth;
+	} catch {
+		return null;
+	}
 }
+
+function saveWebAuth(auth: WebAuth): void {
+	mkdirSync(HOME, { recursive: true });
+	writeFileSync(WEB_AUTH_FILE, JSON.stringify(auth, null, 1) + "\n", { mode: 0o600 });
+	try {
+		chmodSync(WEB_AUTH_FILE, 0o600);
+	} catch {
+		/* 权限收紧失败不影响使用 */
+	}
+}
+
+function clearWebAuth(): void {
+	try {
+		rmSync(WEB_AUTH_FILE, { force: true });
+	} catch {
+		/* 已不存在 */
+	}
+}
+
+let webAuth: WebAuth | null = loadWebAuth();
+let balanceCache: { at: number; result: BalanceResult } | null = null;
+
+async function getBalance(force = false): Promise<BalanceResult> {
+	if (!webAuth) throw Error("未登录网页账号，先 /cbc balance login");
+	if (!force && balanceCache && Date.now() - balanceCache.at < 5 * 60_000) return balanceCache.result;
+	const fresh = await ensureFreshAuth(webAuth);
+	if (fresh !== webAuth) {
+		webAuth = fresh;
+		saveWebAuth(fresh);
+	}
+	const result = await queryBalance(fresh);
+	if (result.credits !== null || result.todayRequests !== null || result.unlimited) balanceCache = { at: Date.now(), result };
+	return result;
+}
+
+function formatBalance(result: BalanceResult): string[] {
+	const lines: string[] = [];
+	if (result.unlimited) lines.push("剩余积分：不限");
+	else if (result.credits !== null) {
+		lines.push(`剩余积分：${formatCredits(result.credits)}${result.total !== null ? ` / ${formatCredits(result.total)}` : ""}`);
+	} else lines.push("剩余积分：查询失败");
+	lines.push(
+		`今日请求：${result.todayRequests ?? "未知"}${result.todayCredits !== null ? ` · 今日积分 ${formatCredits(result.todayCredits)}` : ""}`,
+	);
+	for (const seg of result.segments.slice(0, 8)) {
+		lines.push(
+			`${seg.source}${seg.expiresAt ? `（${formatExpiry(seg.expiresAt)} 到期）` : ""} 剩 ${formatCredits(seg.remaining)} / ${formatCredits(seg.total)}`,
+		);
+	}
+	if (result.segments.length > 8) lines.push(`… 另有 ${result.segments.length - 8} 条积分批次`);
+	if (result.errors.length) lines.push(`错误：${result.errors.join("；")}`);
+	if (webAuth?.refreshExpiresAt) lines.push(`登录有效至：${formatExpiry(webAuth.refreshExpiresAt)}`);
+	return lines;
+}
+
 const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"];
 const EFFORT_BY_LEVEL: Record<string, string> = {
 	off: "minimal",
@@ -537,9 +578,16 @@ const LEAN_ENV: Record<string, string> = {
 };
 
 function minimalEnv(): NodeJS.ProcessEnv {
-	const keep = ["HOME", "PATH", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR", "NO_PROXY", "no_proxy", "HTTP_PROXY", "http_PROXY", "HTTPS_PROXY", "https_proxy"];
+	const keep = [
+		"HOME", "PATH", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL",
+		"NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR",
+		"NO_PROXY", "no_proxy", "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
+		"CODEBUDDY_API_KEY", "CODEBUDDY_INTERNET_ENVIRONMENT",
+	];
 	const env: NodeJS.ProcessEnv = {};
 	for (const k of keep) if (process.env[k]) env[k] = process.env[k];
+	// 中国版 API Key 必须带 CODEBUDDY_INTERNET_ENVIRONMENT=internal；extraEnv 可覆盖
+	if (!env.CODEBUDDY_INTERNET_ENVIRONMENT) env.CODEBUDDY_INTERNET_ENVIRONMENT = "internal";
 	if (settings.lean !== false) Object.assign(env, LEAN_ENV);
 	if (settings.extraEnv) Object.assign(env, settings.extraEnv);
 	env.CBC_PI_HOST = "1";
@@ -891,9 +939,8 @@ function streamCodebuddy(
 			const onlyText = output.content.length === 1 && output.content[0]?.type === "text" ? String((output.content[0] as { text?: string }).text ?? "") : "";
 			if (onlyText && looksLikeAuthFail(onlyText)) {
 				authBroken = onlyText.slice(0, 160);
-				confirmed = { in: false, user: "", at: Date.now() };
 				dropHeld("认证失败");
-				throw Error(`CodeBuddy 登录态不可用：${authBroken}\n在 pi 里跑 /cbc 走登录（或 /cbc login 直连）`);
+				throw Error(`CodeBuddy API Key 不可用：${authBroken}\n检查环境变量 CODEBUDDY_API_KEY 后重启 pi`);
 			}
 
 			const hasToolCalls = output.content.some(c => c.type === "toolCall");
@@ -949,9 +996,9 @@ function streamCodebuddy(
 				dropHeld("已中断");
 			}
 			lastError = output.errorMessage ?? "unknown";
-			if (!aborted && looksLikeAuthFail(output.errorMessage ?? "", 400) && !output.errorMessage?.startsWith("CodeBuddy 登录态不可用")) {
+			if (!aborted && looksLikeAuthFail(output.errorMessage ?? "", 400) && !output.errorMessage?.startsWith("CodeBuddy API Key 不可用")) {
 				authBroken = (output.errorMessage ?? "").slice(0, 160);
-				output.errorMessage = `CodeBuddy 登录态不可用：${authBroken}\n在 pi 里跑 /cbc 走登录（或 /cbc login 直连）`;
+				output.errorMessage = `CodeBuddy API Key 不可用：${authBroken}\n检查环境变量 CODEBUDDY_API_KEY 后重启 pi`;
 			}
 			if (!aborted && /context|too long|maximum context|超出/i.test(output.errorMessage ?? "")) {
 				// 不能读 try 里的局部变量：错如果在它们声明前就抛了，这里会撞 TDZ，连 error 事件都推不出去
@@ -1042,12 +1089,6 @@ export default async function (pi: ExtensionAPI) {
 		// 新会话 / 恢复 / fork / reload 都不能接着用上一个会话的 cbc 历史
 		dropHeld("会话切换");
 		activeProvider = ctx.model?.provider ?? "";
-		if (activeProvider === PROVIDER && ctx.mode !== "print") {
-			// 后台确证登录态，不等它：拿结果时再刷状态栏。print 模式不起这个进程（每跑一次 -p 就多一个几百 MB 的子进程）
-			void confirmAuth()
-				.then(() => updateStatus(ctx))
-				.catch(() => {});
-		}
 		// 非 cbc 启动时也要走一遍，把上一会话残留的 footer 状态清掉
 		updateStatus(ctx);
 	});
@@ -1091,12 +1132,12 @@ export default async function (pi: ExtensionAPI) {
 
 	pi.registerCommand("cbc", {
 		description: "CodeBuddy CLI 模型：账本与设置（档位在 /cbc 换）",
-		args: "[model|credit|account|login|logout|doctor]",
+		args: "[model|credit|balance|checkin|account|login|logout|doctor]",
 		handler: async (args, ctx) => {
 			const parts = String(args ?? "").trim().split(/\s+/).filter(Boolean);
 			if (parts.length === 0) {
 				if (!ctx.hasUI) {
-					const r = reportCredit();
+					const r = await reportCredit();
 					writeReport(r);
 					ctx.ui.notify(r, "info");
 					return;
@@ -1155,18 +1196,28 @@ function measuredRate(id: string): { per1k: number | null; perTurn: number | nul
 	};
 }
 
-function reportCredit(refresh = false): string {
+async function reportCredit(refresh = false): Promise<string> {
 	const sum = ledgerSum();
 	const local = scanLocalCredit(refresh);
 	const id = selectedModel();
 	const m = metaOf(id);
 	const rate = measuredRate(id);
-	return [
+	const lines = [
 		`本会话：${round2(sessionCredit)} credit / ${sessionCalls} 轮`,
 		`pi 账本：累计 ${sum.total} credit · ${sum.calls} 轮 · 今日 ${sum.today}`,
 		`本机 cbc 会话：${local.total} credit / ${local.sessions} 个会话档`,
 		`当前模型 ${id}${m?.credit != null ? ` 倍率 x${m.credit}` : ""}${rate.perTurn != null ? ` · 实测 ${rate.perTurn} credit/轮${rate.per1k != null ? `、${rate.per1k} credit/1K 未命中 input` : ""}（近 ${rate.rows} 轮）` : ""}`,
-	].join("\n");
+	];
+	if (webAuth) {
+		try {
+			const bal = await getBalance();
+			const shown = bal.unlimited ? "不限" : bal.credits !== null ? formatCredits(bal.credits) : "查询失败";
+			lines.push(`网页账号剩余积分：${shown}`);
+		} catch {
+			lines.push("网页账号剩余积分：查询失败");
+		}
+	}
+	return lines.join("\n");
 }
 
 async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Promise<string | null> {
@@ -1208,104 +1259,76 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 	}
 
 	if (sub === "account") {
-		if (ctx.hasUI) ctx.ui.notify("正在等 cbc 返回账号信息（要拉起 SDK 子进程，可能十几秒）", "info");
-		try {
-			const info = await confirmAuth(true);
-			if (!info || !Object.keys(info).length) {
-				updateStatus(ctx);
-				return "未登录（accountInfo 返回为空）。走「登录 cbc」或 /cbc login";
-			}
-			updateStatus(ctx);
-			const shown = Object.entries(info).map(([k, v]) => `${k}=${typeof v === "object" ? JSON.stringify(v) : String(v)}`);
-			return [
-				`账号: ${shown.join(" · ")}`,
-				`本机累计: ${round2(scanLocalCredit().total)}cr / ${scanLocalCredit().sessions} 个会话档`,
-			].join("\n");
-		} catch (e) {
-			return `账号信息失败：${redact(errText(e)).slice(0, 200)}`;
-		}
+		return [
+			`API Key: ${apiKeyConfigured() ? "已配置（CODEBUDDY_API_KEY）" : "未配置（设置 CODEBUDDY_API_KEY 后重启 pi）"}`,
+			`网页账号: ${webAuth ? `已登录${webAuth.userName ? `：${webAuth.userName}` : ""}` : "未登录"}`,
+			`本机累计: ${round2(scanLocalCredit().total)}cr / ${scanLocalCredit().sessions} 个会话档`,
+		].join("\n");
 	}
 
 	if (sub === "login") {
-		let shown = "";
-		// 先确证：实测已登录时 authenticate 也会发 auth_url（11s 走完整个浏览器流程），
-		// 所以上面那种“没拿到 URL 就是本来已登录”的分界不成立，只能先问一次账号
-		try {
-			const cur = await confirmAuth(true);
-			if (cur && Object.keys(cur).length) {
-				const who = accountNameOf(cur);
-				authBroken = "";
-				updateStatus(ctx);
-				return `已登录${who ? `：${who}` : ""}`;
-			}
-			if (!cur) {
-				// 确证接口本身报错：别断言未登录，直接走认证（已登录时走一遍也只是重拿 token）
-			}
-		} catch {
-			// 确证不了就当作未登录，继续走认证
-		}
-		try {
-			const info = await sdkLogin(homedir(), settings.sdkPath, url => {
-				shown = url;
-				try {
-					writeFileSync(join(HOME, "login-url.txt"), url + "\n");
-				} catch {
-					/* 写不下还有 last-report */
-				}
-				writeReport(`登录地址（已尝试自动开浏览器；没弹就手动访问下面这行）：\n${url}`);
-				if (ctx.hasUI) ctx.ui.notify(`看浏览器授权；没弹出打开 ${join(HOME, "login-url.txt")}`, "info");
-			});
-			const name = accountNameOf(info);
-			confirmed = { in: true, user: name, at: Date.now() };
-			dropHeld("重新登录");
-			authBroken = "";
-			updateStatus(ctx);
-			return `登录成功${name ? `：${name}` : ""}`;
-		} catch (e) {
-			return `登录失败：${redact(errText(e)).slice(0, 200)}${shown ? `\n地址：${shown}` : ""}`;
-		}
+		return "模型登录态来自环境变量 CODEBUDDY_API_KEY：在启动 pi 的环境里设置后重启 pi（中国版配 CODEBUDDY_INTERNET_ENVIRONMENT=internal，未设时默认 internal）";
 	}
 
 	if (sub === "logout") {
-		// 先确证：对本来就没登录的机器发登出没意义，也别白弹确认框
-		if (confirmed && !confirmed.in) return "当前就没登录，不用登出。要登录走「登录 cbc」或 /cbc login";
-		let who = confirmed?.user ?? "";
-		if (!confirmed || confirmed.in) {
+		return "模型登录态来自环境变量 CODEBUDDY_API_KEY：从启动环境里移除它并重启 pi 即可";
+	}
+
+	if (sub === "balance") {
+		const action = (parts[1] ?? "").toLowerCase();
+		if (action === "login") {
+			if (ctx.hasUI) ctx.ui.notify("等待浏览器授权网页账号…", "info");
 			try {
-				const info = await confirmAuth(true);
-				if (info) {
-					who = accountNameOf(info);
-					if (!confirmed?.in) return "没动：确证下来当前就是未登录，不用登出";
-				}
-			} catch {
-				// 确证失败不拦登出，只是少了个名字
-			}
-		}
-		const done = (msg: string) => {
-			authBroken = "";
-			updateStatus(ctx);
-			return msg;
-		};
-		if (!ctx.hasUI) {
-			if (!(parts[1] === "confirm" && parts[2] === "yes")) return `没动：登出会连带清掉本机 cbc 命令行的登录态${who ? `（当前 ${who}）` : ""}。确认请执行 /cbc logout confirm yes`;
-			try {
-				dropHeld("登出");
-				await sdkLogout(homedir(), settings.sdkPath);
-				confirmed = { in: false, user: "", at: Date.now() };
-				return done("已登出：缓存 token 已清除，下一轮会失败，走「登录 cbc」或 /cbc login 重登");
+				const auth = await loginWorkBuddy({
+					onAuthUrl: (url, opened) => {
+						try {
+							writeFileSync(join(HOME, "balance-login-url.txt"), url + "\n");
+						} catch {
+							/* 写不下还有通知 */
+						}
+						if (ctx.hasUI) {
+							const tail = opened ? "已尝试打开浏览器；没弹出就手动访问" : "请在浏览器打开";
+							ctx.ui.notify(`${tail}（也写在 ${join(HOME, "balance-login-url.txt")}）`, "info");
+						}
+					},
+				});
+				webAuth = auth;
+				saveWebAuth(auth);
+				balanceCache = null;
+				updateStatus(ctx);
+				return `网页账号已登录${auth.userName ? `：${auth.userName}` : ""}`;
 			} catch (e) {
-				return `登出失败：${redact(errText(e)).slice(0, 200)}`;
+				return `网页账号登录失败：${redact(errText(e)).slice(0, 200)}`;
 			}
 		}
-		const ok1 = await ctx.ui.confirm("登出 CodeBuddy？", `会同时清掉本机 cbc 命令行的登录态${who ? `（当前：${who}）` : ""}，之后要重新走浏览器授权。`);
-		if (!ok1) return "没动：已取消登出";
+		if (action === "logout") {
+			webAuth = null;
+			balanceCache = null;
+			clearWebAuth();
+			updateStatus(ctx);
+			return "已退出网页账号";
+		}
+		if (!webAuth) return "未登录网页账号，先 /cbc balance login";
 		try {
-			dropHeld("登出");
-			await sdkLogout(homedir(), settings.sdkPath);
-			confirmed = { in: false, user: "", at: Date.now() };
-			return done("已登出：下一轮会失败，走「登录 cbc」或 /cbc login 重登");
+			const result = await getBalance(action === "refresh");
+			return formatBalance(result).join("\n");
 		} catch (e) {
-			return `登出失败：${redact(errText(e)).slice(0, 200)}`;
+			return `余额查询失败：${redact(errText(e)).slice(0, 200)}`;
+		}
+	}
+
+	if (sub === "checkin") {
+		if (!webAuth) return "未登录网页账号，先 /cbc balance login";
+		try {
+			const fresh = await ensureFreshAuth(webAuth);
+			if (fresh !== webAuth) {
+				webAuth = fresh;
+				saveWebAuth(fresh);
+			}
+			const res = await manualCheckin(webAuth);
+			return res.message;
+		} catch (e) {
+			return `签到失败：${redact(errText(e)).slice(0, 200)}`;
 		}
 	}
 
@@ -1318,7 +1341,8 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 			`可选模型: ${discovered.ids.length} · 目录条目 ${Object.keys(discovered.meta).length}${age != null ? ` · 缓存 ${age} 天前` : ""}`,
 			`当前模型: ${modelLine(selectedModel())}`,
 			`模型目录: ${CATALOG_GLOB_DIR}${discovered.catalogError ? ` · ${discovered.catalogError}` : ""}（来源：${discovered.catalogSource ?? "local_storage"}）`,
-			`登录态: ${authLabel()}`,
+			`API Key: ${apiKeyConfigured() ? "已配置" : "未配置（CODEBUDDY_API_KEY）"}`,
+			`网页账号: ${webAuth ? `已登录${webAuth.userName ? `：${webAuth.userName}` : ""}` : "未登录"}`,
 			authBroken ? `上次认证错误: ${authBroken.slice(0, 120)}` : "",
 			`SDK: ${sdkLoadedPath() ?? "未加载"}`,
 			`shim: ${shim} ${existsSync(shim) ? "ok" : "缺失"}`,
@@ -1337,7 +1361,7 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 			.join("\n");
 	}
 
-	return `不认识 /cbc ${sub}（可用：model / credit / account / login / logout / doctor）`;
+	return `不认识 /cbc ${sub}（可用：model / credit / balance / checkin / account / login / logout / doctor）`;
 }
 
 /** 当前会话的模型 provider；用来判断 footer 状态该显示还是清空 */
@@ -1350,11 +1374,10 @@ function updateStatus(ctx: { ui: { setStatus(key: string, text?: string): void }
 	let text: string | undefined;
 	if (activeProvider !== PROVIDER) {
 		text = undefined;
+	} else if (!apiKeyConfigured()) {
+		text = "cbc 未配置 API Key · 看 /cbc doctor";
 	} else if (authBroken) {
-		text = "cbc 登录态异常 · 跑 /cbc login";
-	} else if (confirmed && !confirmed.in) {
-		// 只有「确证过是未登录」才报未登录；光看目录痕迹会误报（登出不删会话档）
-		text = "cbc 未登录 · 跑 /cbc login";
+		text = "cbc API Key 认证失败 · 看 /cbc doctor";
 	} else if (!discovered.version) {
 		text = "cbc 不可用";
 	} else {
@@ -1390,7 +1413,7 @@ async function cbcMenu(ctx: ExtensionCommandContext): Promise<void> {
 		const sum = ledgerSum();
 		const eff = pickEffort(m, { reasoning: ctx.thinkingLevel ?? "medium" } as never);
 		const title =
-			`cbc · ${cur}${m?.credit != null ? ` x${m.credit}` : ""} · effort ${eff ?? "-"} · ${authLabel()} · ` +
+			`cbc · ${cur}${m?.credit != null ? ` x${m.credit}` : ""} · effort ${eff ?? "-"} · ${keyLabel()} · ` +
 			`本会话 ${round2(sessionCredit)}cr/${sessionCalls}轮 · 累计 ${sum.total}cr`;
 		const choice = await ctx.ui.select(title, ["换模型", "诊断与账号"]);
 		if (choice == null) return;
@@ -1420,19 +1443,40 @@ async function cbcMenu(ctx: ExtensionCommandContext): Promise<void> {
 		}
 
 		if (choice === "诊断与账号") {
-			const pick = await ctx.ui.select(`诊断与账号 · ${authLabel()}`, [
+			const pick = await ctx.ui.select(`诊断与账号 · ${keyLabel()}`, [
 				"用量汇总",
+				"查余额",
+				"今日签到",
+				`网页账号：${webAuth ? `已登录${webAuth.userName ? `（${webAuth.userName}）` : ""}` : "未登录"}`,
 				"环境与自检",
 				"刷新模型目录",
 				"账号信息",
 				"────────",
-				"登录 cbc",
-				"⚠ 登出 cbc",
+				webAuth ? "网页账号登出" : "网页账号登录",
 			]);
 			if (pick == null || pick === "────────") continue;
 
 			if (pick === "用量汇总") {
-				await showPage(ctx, "用量", reportCredit().split("\n"));
+				await showPage(ctx, "用量", (await reportCredit()).split("\n"));
+				continue;
+			}
+			if (pick === "查余额") {
+				const out = (await cbcSubcommand(["balance"], ctx)) ?? "拿不到余额";
+				writeReport(out);
+				await showPage(ctx, "余额", out.split("\n"));
+				continue;
+			}
+			if (pick === "今日签到") {
+				const out = (await cbcSubcommand(["checkin"], ctx)) ?? "没动作";
+				writeReport(out);
+				ctx.ui.notify(out, "info");
+				continue;
+			}
+			if (pick.startsWith("网页账号登")) {
+				const action = pick.includes("登录") ? "login" : "logout";
+				const out = (await cbcSubcommand(["balance", action], ctx)) ?? "没动作";
+				writeReport(out);
+				ctx.ui.notify(out, "info");
 				continue;
 			}
 			if (pick.startsWith("环境与自检")) {
@@ -1451,12 +1495,6 @@ async function cbcMenu(ctx: ExtensionCommandContext): Promise<void> {
 				const out = (await cbcSubcommand(["account"], ctx)) ?? "拿不到账号信息";
 				writeReport(out);
 				await showPage(ctx, "账号", out.split("\n"));
-				continue;
-			}
-			if (pick.startsWith("登录") || pick.startsWith("⚠ 登出")) {
-				const out = (await cbcSubcommand([pick.startsWith("登录") ? "login" : "logout"], ctx)) ?? "没动作";
-				writeReport(out);
-				ctx.ui.notify(out, "info");
 				continue;
 			}
 			continue;

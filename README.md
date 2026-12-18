@@ -4,10 +4,12 @@
 
 不反代 cbc 的网关，不读也不导出你的登录凭证。工具（read / bash / edit / grep…）全部由 pi 执行，cbc 侧一个工具都不会真跑。
 
+模型推理用环境变量 `CODEBUDDY_API_KEY`（中国版配 `CODEBUDDY_INTERNET_ENVIRONMENT=internal`，未设时本包默认传 `internal`）。可选功能：独立网页账号登录查余额、今日用量与手动签到。
+
 ## 装
 
 ```bash
-pi install git:github.com/Young143l/pi-codebuddy@v2.7.0
+pi install git:github.com/Young143l/pi-codebuddy@v2.8.0
 ```
 
 需要 node ≥ 20 和能访问 npm registry。依赖 `@tencent-ai/agent-sdk` 自带一份完整的 CodeBuddy CLI（约 264MB），**所以你不必再单独装 `@tencent-ai/codebuddy-code`**——本包只用自带那份，版本跟 SDK 一起钉死。
@@ -22,27 +24,44 @@ cd ~/.pi/agent/git/github.com/Young143l/pi-codebuddy && npm run smoke
 
 ## 用
 
-```
-/cbc                菜单；从没登录过时会先把你拦在登录页
-/model              选 codebuddy/cbc
-/cbc login          不想开菜单就直接这条：把登录 URL 打给你，浏览器扫一下
+先在启动 pi 的环境里设好 API Key（只读环境变量，不落盘、不打印）：
+
+```bash
+export CODEBUDDY_API_KEY="你的 Key"
+export CODEBUDDY_INTERNET_ENVIRONMENT=internal   # 中国版；不设时本包默认 internal
 ```
 
-登录态靠 SDK 的 `accountInfo()` 确证（实测约 2s，结果缓存 60s）：进会话时在后台确证一次，点登录/登出/账号前再刷新一次。token 在系统钥匙串里，本包不读也不导出。真撞上认证失败，cbc 那句 `Authentication required…` 会转成人话报错。
+```
+/cbc                菜单：换模型 / 诊断与账号
+/model              选 codebuddy/cbc
+/cbc login          提示如何设置 CODEBUDDY_API_KEY（模型侧不跑浏览器 OAuth）
+```
 
 | 命令 | 作用 |
 |---|---|
 | `/cbc` | 菜单：换模型 / 诊断与账号（动态值只出现在标题行，含实发强度） |
 | `/cbc model [id]` | 列可选模型（带倍率、窗口、是否支持工具与图片）/ 切换 |
-| `/cbc credit` | 本会话与本机累计额度、当前档实测单价 |
-| `/cbc account` / `login` / `logout` | 账号信息、登录、登出。两者都先花约 2s 确证登录态：已登录点登录不会重走浏览器，未登录点登出不会发 logout。登出仍需一道确认，会连带清掉本机 cbc 的登录态 |
+| `/cbc credit` | 本会话与本机累计额度、当前档实测单价；网页账号已登录时附剩余积分 |
+| `/cbc account` | API Key 配置状态、网页账号状态、本机累计 |
 | `/cbc doctor` | 自检：包内 CLI 路径与版本、可选模型数、SDK、shim、生效窗口、强度对照 |
+| `/cbc balance` | 查网页账号剩余积分、积分批次到期与今日请求数（5 分钟缓存） |
+| `/cbc balance login` / `logout` | 独立网页账号登录（浏览器 OAuth）/ 退出（删本地令牌） |
+| `/cbc checkin` | 手动签到一次（不自动、不定时、不多账号） |
 
-默认模型 `deepseek-v4.1-flash`（倍率 x0.11），默认走常驻会话。**推理强度没有独立开关**：只跟随 pi 的 `/thinking`，该档不支持的强度自动贴合到最近的一个（`xhigh` / `max` 按档位能力开放，不支持的档在 `/thinking` 里根本不出现）。
+默认模型 `deepseek-v4.1-flash`（倍率 x0.11），模型请求固定走 SDK 常驻会话。**推理强度没有独立开关**：只跟随 pi 的 `/thinking`，该档不支持的强度自动贴合到最近的一个（`xhigh` / `max` 按档位能力开放，不支持的档在 `/thinking` 里根本不出现）。
 
 ## 常驻会话
 
 一个 cbc 会话常驻：首轮把 pi 的完整上下文推过去，之后只递增量（工具结果、新消息）。pi 侧一压缩、一 fork、一改分支、一换模型或模型配置，就关掉重建。SDK 加载失败或单轮超时直接报错，不再回退单次 CLI 进程。
+
+命中率按 `cacheRead / 整段 prompt` 算：增量轮约 95%+，首次建立轮约 38%。
+
+## 网页账号（余额 / 用量 / 手动签到）
+
+- 独立登录：`/cbc balance login` 调 `copilot.tencent.com` 的 OAuth 流程，浏览器授权后把令牌单独存在 `~/.cache/pi-cbc/web-auth.json`（0600）；不读 `~/.codebuddy`，不碰浏览器 Cookie，任何命令与 doctor 输出都不含令牌。
+- 查询余额：`/cbc balance` 调 `${host}/v2/billing/meter/get-user-resource`（企业账号走 `/v2/billing/meter/get-enterprise-user-usage`），今日请求数走 `/billing/meter/get-user-request-usage`；只在主动执行命令时请求，5 分钟缓存，401 提示重新登录不重试。
+- 手动签到：`/cbc checkin` 只在你手动执行时发一次 `daily-checkin` 请求，不做自动签到、跨日定时、多账号或失败重试。
+- 这些是未公开的网页接口，可能随时改动或失效；失败只提示，不影响模型对话。`/cbc balance logout` 删除本地令牌。
 
 ## 没有 UI 的设置字段
 
@@ -88,7 +107,7 @@ pi install ./            # 本地目录安装不会自动装依赖，所以上�
 
 ## 限制
 
-- cbc 没有账户级剩余额度接口（CLI 参数、stream-json 元数据、ACP usage、SDK `AccountInfo` 都查过），所以只统计已用、不做拦截；2.1.0 起连手填总额度一并去掉
+- 模型侧余额只能靠网页账号查询（API Key 只用于模型网关，查不了余额）；`/cbc credit` 本地账本只统计已用、不做拦截
 - `@tencent-ai/agent-sdk` 是 Preview（`unstable_v2_*`），`SessionOptions` 的类型声明落后于运行时；用法按实测写死，版本钉在 `0.3.313`
 - 常驻会话自己攒历史，pi 侧的改动它不知道；pi 历史变化时扩展会关掉并重建会话
 - Windows 路径与进程终止分支已按平台写，但**未在真机 Windows 上实测**

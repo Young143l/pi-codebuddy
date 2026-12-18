@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.8.0 - 2026-12-18
+
+模型侧改为 API Key 登录；新增独立网页账号余额/用量查询与手动签到。
+
+- 模型登录只读环境变量 `CODEBUDDY_API_KEY`（`minimalEnv` 白名单透传），中国版默认 `CODEBUDDY_INTERNET_ENVIRONMENT=internal`；删除 SDK 浏览器 OAuth 登录/登出、`accountInfo` 确证与启动后台确证进程；`/cbc account` 改为显示 Key 配置状态与网页账号状态；状态栏提示 Key 是否配置。
+- 新增 `extensions/lib/cbc-billing.ts`：独立网页 OAuth（`copilot.tencent.com/v2/plugin/auth/*`）与刷新、`/v2/billing/meter/get-user-resource` 积分/批次解析（企业账号走 `get-enterprise-user-usage`）、今日请求用量、手动 `daily-checkin`（含 `/billing/meter/daily-checkin` 回退）。
+- 令牌单独保存到 `~/.cache/pi-cbc/web-auth.json`（0600），不读 `~/.codebuddy` 与浏览器 Cookie，输出与 doctor 不打印令牌；`/cbc balance logout` 删除。
+- 新增 `/cbc balance [login|logout|refresh]`、`/cbc checkin`；诊断与账号菜单加“查余额”“今日签到”“网页账号登录/登出”；`/cbc credit` 已登录网页账号时附剩余积分；错误信息改为 API Key 指引（含 `401 Unauthorized` 识别）。
+- 新增 `test/billing.test.mts`；`npm test` 依次跑 rules、context、billing 单测与 smoke。
+
 ## 2.7.0 - 2026-12-18
 
 移除 CLI 单次通道与回退，只保留 SDK 常驻会话；精简 `/cbc` 入口与提示词渲染。

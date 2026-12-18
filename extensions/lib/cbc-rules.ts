@@ -13,7 +13,7 @@ export const DEFAULT_MAX_OUTPUT = 64000;
  *   - 英文：认证错误短语打头并紧跟句末标点或结束，或行首明确让去 /login
  *   - 中文：整段就是未登录/请先登录这类短指令，不认「未登录时会…」这种正文开头
  */
-export const AUTH_FAIL_EN = /^(?:error:?|fatal:?|提示)?\s*[`'"]?\s*(?:authentication required|not logged in|unauthorized|invalid (?:authentication )?token|token (?:expired|invalid))\s*(?:[.!！。:：;；]|$)/i;
+export const AUTH_FAIL_EN = /^(?:401\s+unauthorized\b|(?:error:?|fatal:?|提示)?\s*[`'"]?\s*(?:authentication required|not logged in|unauthorized|invalid (?:authentication )?token|token (?:expired|invalid))\s*(?:[.!！。:：;；]|$))/i;
 export const AUTH_FAIL_LOGIN = /^(?:please\s+)?(?:use|run)\s+[`'"]?\/login\b|^(?:请(?:先)?)?(?:运行|执行|使用|用)?\s*\/login/i;
 export const AUTH_FAIL_ZH = /^(?:未登录|请先登录|登录已过期|登录态不可用|鉴权失败)\s*[。.!！，,：:;；]?\s*(?:请(?:先)?(?:重新)?登录|请(?:运行|执行|使用|用)\s*\/?login)?\s*$/i;
 export const AUTH_FAIL_CRED = /\bcredentials?(?: are)? (?:missing|invalid|expired)\b|凭据(?:缺失|失效|已过期|无效)/i;
