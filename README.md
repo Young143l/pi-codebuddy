@@ -39,12 +39,12 @@ export CODEBUDDY_INTERNET_ENVIRONMENT=internal   # 中国版；不设时本包�
 
 | 命令 | 作用 |
 |---|---|
-| `/cbc` | 菜单：换模型 / 诊断与账号。诊断与账号下 5 项：余额与用量、今日签到、账号、环境与自检、刷新模型目录 |
+| `/cbc` | 菜单：换模型 / 诊断与账号。诊断与账号下 5 项：余额、今日签到、账号、环境与自检、刷新模型目录 |
 | `/cbc model [id]` | 列可选模型（带倍率、窗口、是否支持工具与图片）/ 切换 |
-| `/cbc credit` | 本会话与本机累计额度、当前档实测单价；网页账号已登录时附剩余积分 |
-| `/cbc account` | API Key 配置状态、网页账号状态、本机累计 |
+| `/cbc credit` | 显示网页账号剩余积分（与 `/cbc balance` 相同） |
+| `/cbc account` | API Key 配置状态、网页账号状态 |
 | `/cbc doctor` | 自检：包内 CLI 路径与版本、可选模型数、SDK、shim、生效窗口、强度对照 |
-| `/cbc balance` | 查网页账号剩余积分、积分批次到期与今日请求数（5 分钟缓存） |
+| `/cbc balance` | 查网页账号剩余积分（5 分钟缓存） |
 | `/cbc balance login` / `logout` | 独立网页账号登录（浏览器 OAuth）/ 退出（删本地令牌） |
 | `/cbc checkin` | 手动签到一次（不自动、不定时、不多账号） |
 
@@ -59,7 +59,7 @@ export CODEBUDDY_INTERNET_ENVIRONMENT=internal   # 中国版；不设时本包�
 ## 网页账号（余额 / 用量 / 手动签到）
 
 - 独立登录：`/cbc balance login` 调 `copilot.tencent.com` 的 OAuth 流程，浏览器授权后把令牌单独存在 `~/.cache/pi-cbc/web-auth.json`（0600）；不读 `~/.codebuddy`，不碰浏览器 Cookie，任何命令与 doctor 输出都不含令牌。
-- 查询余额：`/cbc balance` 调 `${host}/v2/billing/meter/get-user-resource`（企业账号走 `/v2/billing/meter/get-enterprise-user-usage`），今日请求数走 `/billing/meter/get-user-request-usage`；只在主动执行命令时请求，5 分钟缓存，401 提示重新登录不重试。
+- 查询余额：`/cbc balance` 调 `${host}/v2/billing/meter/get-user-resource`（企业账号走 `/v2/billing/meter/get-enterprise-user-usage`）；只在主动执行命令时请求，5 分钟缓存，401 提示重新登录不重试；只显示剩余积分与登录有效期。
 - 手动签到：`/cbc checkin` 只在你手动执行时发一次 `daily-checkin` 请求，不做自动签到、跨日定时、多账号或失败重试。
 - 这些是未公开的网页接口，可能随时改动或失效；失败只提示，不影响模型对话。`/cbc balance logout` 删除本地令牌。
 
@@ -107,7 +107,7 @@ pi install ./            # 本地目录安装不会自动装依赖，所以上�
 
 ## 限制
 
-- 模型侧余额只能靠网页账号查询（API Key 只用于模型网关，查不了余额）；`/cbc credit` 本地账本只统计已用、不做拦截
+- 模型侧余额只能靠网页账号查询（API Key 只用于模型网关，查不了余额）；本机用量账本仍在 `~/.cache/pi-cbc/usage.jsonl`，界面只显示剩余积分、不做拦截
 - `@tencent-ai/agent-sdk` 是 Preview（`unstable_v2_*`），`SessionOptions` 的类型声明落后于运行时；用法按实测写死，版本钉在 `0.3.313`
 - 常驻会话自己攒历史，pi 侧的改动它不知道；pi 历史变化时扩展会关掉并重建会话
 - Windows 路径与进程终止分支已按平台写，但**未在真机 Windows 上实测**

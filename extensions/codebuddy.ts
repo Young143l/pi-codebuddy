@@ -64,10 +64,6 @@ function apiKeyConfigured(): boolean {
 	return typeof v === "string" && v.trim().length > 0;
 }
 
-function keyLabel(): string {
-	return apiKeyConfigured() ? "API Key 已配置" : "API Key 未配置";
-}
-
 // ---------------------------------------------------------------- 网页账号（独立登录，查余额/签到）
 
 function loadWebAuth(): WebAuth | null {
@@ -118,18 +114,8 @@ async function getBalance(force = false): Promise<BalanceResult> {
 function formatBalance(result: BalanceResult): string[] {
 	const lines: string[] = [];
 	if (result.unlimited) lines.push("剩余积分：不限");
-	else if (result.credits !== null) {
-		lines.push(`剩余积分：${formatCredits(result.credits)}${result.total !== null ? ` / ${formatCredits(result.total)}` : ""}`);
-	} else lines.push("剩余积分：查询失败");
-	lines.push(
-		`今日请求：${result.todayRequests ?? "未知"}${result.todayCredits !== null ? ` · 今日积分 ${formatCredits(result.todayCredits)}` : ""}`,
-	);
-	for (const seg of result.segments.slice(0, 8)) {
-		lines.push(
-			`${seg.source}${seg.expiresAt ? `（${formatExpiry(seg.expiresAt)} 到期）` : ""} 剩 ${formatCredits(seg.remaining)} / ${formatCredits(seg.total)}`,
-		);
-	}
-	if (result.segments.length > 8) lines.push(`… 另有 ${result.segments.length - 8} 条积分批次`);
+	else if (result.credits !== null) lines.push(`剩余积分：${formatCredits(result.credits)}`);
+	else lines.push("剩余积分：查询失败");
 	if (result.errors.length) lines.push(`错误：${result.errors.join("；")}`);
 	if (webAuth?.refreshExpiresAt) lines.push(`登录有效至：${formatExpiry(webAuth.refreshExpiresAt)}`);
 	return lines;
@@ -467,73 +453,6 @@ function ledgerTail(n: number): LedgerRow[] {
 	} catch {
 		return [];
 	}
-}
-
-function ledgerSum(): { total: number; today: number; calls: number } {
-	let total = 0;
-	let today = 0;
-	let calls = 0;
-	const day = new Date().toDateString();
-	try {
-		for (const line of readFileSync(LEDGER, "utf8").split("\n")) {
-			if (!line.trim()) continue;
-			try {
-				const r = JSON.parse(line) as LedgerRow;
-				total += r.credit || 0;
-				calls += 1;
-				if (new Date(r.ts).toDateString() === day) today += r.credit || 0;
-			} catch {
-				/* skip */
-			}
-		}
-	} catch {
-		/* 无账本 */
-	}
-	return { total: round2(total), today: round2(today), calls };
-}
-
-let localCache: { at: number; total: number; sessions: number } | null = null;
-
-/** cbc 不主动暴露剩余额度；本机累计只能扫它自己的会话档（免费，不再起进程） */
-function scanLocalCredit(force = false): { total: number; sessions: number } {
-	if (!force && localCache && Date.now() - localCache.at < 30_000) return localCache;
-	let total = 0;
-	const root = join(homedir(), ".codebuddy", "projects");
-	if (!existsSync(root)) {
-		localCache = { at: Date.now(), total: 0, sessions: 0 };
-		return localCache;
-	}
-	let sessions = 0;
-	for (const proj of readdirSync(root)) {
-		const dir = join(root, proj);
-		let files: string[] = [];
-		try {
-			files = readdirSync(dir).filter(f => f.endsWith(".jsonl"));
-		} catch {
-			continue;
-		}
-		sessions += files.length;
-		for (const f of files) {
-			let text = "";
-			try {
-				text = readFileSync(join(dir, f), "utf8");
-			} catch {
-				continue;
-			}
-			for (const line of text.split("\n")) {
-				if (!line.includes('"credit"')) continue;
-				try {
-					const d = JSON.parse(line);
-					const c = d?.providerData?.rawUsage?.credit;
-					if (typeof c === "number") total += c;
-				} catch {
-					/* skip */
-				}
-			}
-		}
-	}
-	localCache = { at: Date.now(), total: round2(total), sessions };
-	return localCache;
 }
 
 function round2(n: number): number {
@@ -1196,32 +1115,13 @@ function measuredRate(id: string): { per1k: number | null; perTurn: number | nul
 	};
 }
 
-function localCreditLines(refresh = false): string[] {
-	const sum = ledgerSum();
-	const local = scanLocalCredit(refresh);
-	const id = selectedModel();
-	const m = metaOf(id);
-	const rate = measuredRate(id);
-	return [
-		`本会话：${round2(sessionCredit)} credit / ${sessionCalls} 轮`,
-		`pi 账本：累计 ${sum.total} credit · ${sum.calls} 轮 · 今日 ${sum.today}`,
-		`本机 cbc 会话：${local.total} credit / ${local.sessions} 个会话档`,
-		`当前模型 ${id}${m?.credit != null ? ` 倍率 x${m.credit}` : ""}${rate.perTurn != null ? ` · 实测 ${rate.perTurn} credit/轮${rate.per1k != null ? `、${rate.per1k} credit/1K 未命中 input` : ""}（近 ${rate.rows} 轮）` : ""}`,
-	];
-}
-
 async function reportCredit(refresh = false): Promise<string> {
-	const lines = localCreditLines(refresh);
-	if (webAuth) {
-		try {
-			const bal = await getBalance();
-			const shown = bal.unlimited ? "不限" : bal.credits !== null ? formatCredits(bal.credits) : "查询失败";
-			lines.push(`网页账号剩余积分：${shown}`);
-		} catch {
-			lines.push("网页账号剩余积分：查询失败");
-		}
+	if (!webAuth) return "未登录网页账号，先 /cbc balance login";
+	try {
+		return formatBalance(await getBalance(refresh)).join("\n");
+	} catch (e) {
+		return `余额查询失败：${redact(errText(e)).slice(0, 200)}`;
 	}
-	return lines.join("\n");
 }
 
 async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Promise<string | null> {
@@ -1266,7 +1166,6 @@ async function cbcSubcommand(parts: string[], ctx: ExtensionCommandContext): Pro
 		return [
 			`API Key: ${apiKeyConfigured() ? "已配置（CODEBUDDY_API_KEY）" : "未配置（设置 CODEBUDDY_API_KEY 后重启 pi）"}`,
 			`网页账号: ${webAuth ? `已登录${webAuth.userName ? `：${webAuth.userName}` : ""}` : "未登录"}`,
-			`本机累计: ${round2(scanLocalCredit().total)}cr / ${scanLocalCredit().sessions} 个会话档`,
 		].join("\n");
 	}
 
@@ -1414,11 +1313,8 @@ async function cbcMenu(ctx: ExtensionCommandContext): Promise<void> {
 	for (;;) {
 		const cur = selectedModel();
 		const m = metaOf(cur);
-		const sum = ledgerSum();
 		const eff = pickEffort(m, { reasoning: ctx.thinkingLevel ?? "medium" } as never);
-		const title =
-			`cbc · ${cur}${m?.credit != null ? ` x${m.credit}` : ""} · effort ${eff ?? "-"} · ${keyLabel()} · ` +
-			`本会话 ${round2(sessionCredit)}cr/${sessionCalls}轮 · 累计 ${sum.total}cr`;
+		const title = `cbc · ${cur}${m?.credit != null ? ` x${m.credit}` : ""} · effort ${eff ?? "-"}`;
 		const choice = await ctx.ui.select(title, ["换模型", "诊断与账号"]);
 		if (choice == null) return;
 
@@ -1448,7 +1344,7 @@ async function cbcMenu(ctx: ExtensionCommandContext): Promise<void> {
 
 		if (choice === "诊断与账号") {
 			const pick = await ctx.ui.select("诊断与账号", [
-				"余额与用量",
+				"余额",
 				"今日签到",
 				"账号",
 				"环境与自检",
@@ -1456,16 +1352,17 @@ async function cbcMenu(ctx: ExtensionCommandContext): Promise<void> {
 			]);
 			if (pick == null) continue;
 
-			if (pick === "余额与用量") {
-				const lines = localCreditLines();
-				if (webAuth) {
+			if (pick === "余额") {
+				let lines: string[];
+				if (!webAuth) lines = ["剩余积分：未登录网页账号（/cbc balance login）"];
+				else {
 					try {
-						lines.push(...formatBalance(await getBalance()));
+						lines = formatBalance(await getBalance());
 					} catch (e) {
-						lines.push(`网页账号余额：查询失败（${redact(errText(e)).slice(0, 160)}）`);
+						lines = [`余额查询失败：${redact(errText(e)).slice(0, 160)}`];
 					}
 				}
-				await showPage(ctx, "余额与用量", lines);
+				await showPage(ctx, "余额", lines);
 				continue;
 			}
 			if (pick === "今日签到") {
