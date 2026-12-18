@@ -1196,18 +1196,22 @@ function measuredRate(id: string): { per1k: number | null; perTurn: number | nul
 	};
 }
 
-async function reportCredit(refresh = false): Promise<string> {
+function localCreditLines(refresh = false): string[] {
 	const sum = ledgerSum();
 	const local = scanLocalCredit(refresh);
 	const id = selectedModel();
 	const m = metaOf(id);
 	const rate = measuredRate(id);
-	const lines = [
+	return [
 		`本会话：${round2(sessionCredit)} credit / ${sessionCalls} 轮`,
 		`pi 账本：累计 ${sum.total} credit · ${sum.calls} 轮 · 今日 ${sum.today}`,
 		`本机 cbc 会话：${local.total} credit / ${local.sessions} 个会话档`,
 		`当前模型 ${id}${m?.credit != null ? ` 倍率 x${m.credit}` : ""}${rate.perTurn != null ? ` · 实测 ${rate.perTurn} credit/轮${rate.per1k != null ? `、${rate.per1k} credit/1K 未命中 input` : ""}（近 ${rate.rows} 轮）` : ""}`,
 	];
+}
+
+async function reportCredit(refresh = false): Promise<string> {
+	const lines = localCreditLines(refresh);
 	if (webAuth) {
 		try {
 			const bal = await getBalance();
@@ -1443,27 +1447,25 @@ async function cbcMenu(ctx: ExtensionCommandContext): Promise<void> {
 		}
 
 		if (choice === "诊断与账号") {
-			const pick = await ctx.ui.select(`诊断与账号 · ${keyLabel()}`, [
-				"用量汇总",
-				"查余额",
+			const pick = await ctx.ui.select("诊断与账号", [
+				"余额与用量",
 				"今日签到",
-				`网页账号：${webAuth ? `已登录${webAuth.userName ? `（${webAuth.userName}）` : ""}` : "未登录"}`,
+				"账号",
 				"环境与自检",
 				"刷新模型目录",
-				"账号信息",
-				"────────",
-				webAuth ? "网页账号登出" : "网页账号登录",
 			]);
-			if (pick == null || pick === "────────") continue;
+			if (pick == null) continue;
 
-			if (pick === "用量汇总") {
-				await showPage(ctx, "用量", (await reportCredit()).split("\n"));
-				continue;
-			}
-			if (pick === "查余额") {
-				const out = (await cbcSubcommand(["balance"], ctx)) ?? "拿不到余额";
-				writeReport(out);
-				await showPage(ctx, "余额", out.split("\n"));
+			if (pick === "余额与用量") {
+				const lines = localCreditLines();
+				if (webAuth) {
+					try {
+						lines.push(...formatBalance(await getBalance()));
+					} catch (e) {
+						lines.push(`网页账号余额：查询失败（${redact(errText(e)).slice(0, 160)}）`);
+					}
+				}
+				await showPage(ctx, "余额与用量", lines);
 				continue;
 			}
 			if (pick === "今日签到") {
@@ -1472,11 +1474,15 @@ async function cbcMenu(ctx: ExtensionCommandContext): Promise<void> {
 				ctx.ui.notify(out, "info");
 				continue;
 			}
-			if (pick.startsWith("网页账号登")) {
-				const action = pick.includes("登录") ? "login" : "logout";
-				const out = (await cbcSubcommand(["balance", action], ctx)) ?? "没动作";
-				writeReport(out);
-				ctx.ui.notify(out, "info");
+			if (pick === "账号") {
+				const info = (await cbcSubcommand(["account"], ctx)) ?? "";
+				const action = webAuth ? "网页账号登出" : "网页账号登录";
+				const choice2 = await ctx.ui.select("账号", [...info.split("\n").map(l => `  ${l}`), action, "↩ 返回"]);
+				if (choice2 === action) {
+					const out = (await cbcSubcommand(["balance", webAuth ? "logout" : "login"], ctx)) ?? "没动作";
+					writeReport(out);
+					ctx.ui.notify(out, "info");
+				}
 				continue;
 			}
 			if (pick.startsWith("环境与自检")) {
@@ -1489,12 +1495,6 @@ async function cbcMenu(ctx: ExtensionCommandContext): Promise<void> {
 				const msg = await refreshCatalogNow();
 				updateStatus(ctx);
 				ctx.ui.notify(msg, "info");
-				continue;
-			}
-			if (pick.startsWith("账号信息")) {
-				const out = (await cbcSubcommand(["account"], ctx)) ?? "拿不到账号信息";
-				writeReport(out);
-				await showPage(ctx, "账号", out.split("\n"));
 				continue;
 			}
 			continue;
